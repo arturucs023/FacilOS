@@ -546,17 +546,44 @@ static int trocea(const char *ln) {
     return 0;
 }
 
+/* v2.4.3-browser: un token con '=' solo es parametro si el comando
+   declara ese nombre. Asi las URLs con query (?q=..., ?query=...) se
+   pasan como posicionales a netsurf/http/descargar_archivo. */
+static int es_par_de(int id, const char *nom) {
+    int j;
+    if (id < 0 || id >= NCMDS) return 0;
+    for (j = 0; j < CMDS[id].npars; j++) {
+        if (!u_strcmp(CMDS[id].pars[j].nombre, nom)) return 1;
+    }
+    return 0;
+}
+
 /* Separa posicionales y parametros. i_cmd = indice del comando (0).
    Devuelve: 0 ok, 1 param sin =, 2 duplicado, 3 excede topes. */
-static int separa(int *bad) {
+static int separa(int *bad, int id) {
     int i;
     npos = 0;
     npar = 0;
     *bad = 0;
     for (i = 1; i < ntok; i++) {
         int e = 0, j;
+        char nom_tok[32];
         while (tok_buf[i][e] && tok_buf[i][e] != '=') e++;
         if (!tok_buf[i][e]) {
+            if (npos >= 8) return 3;
+            u_strcpy(pos_arg[npos++], tok_buf[i]);
+            continue;
+        }
+        {
+            int k = 0;
+            while (k < e && k < 31) {
+                nom_tok[k] = tok_buf[i][k];
+                k++;
+            }
+            nom_tok[k] = 0;
+        }
+        if (!es_par_de(id, nom_tok)) {
+            /* URL u otro texto con '=': posicional tal cual. */
             if (npos >= 8) return 3;
             u_strcpy(pos_arg[npos++], tok_buf[i]);
             continue;
@@ -4817,7 +4844,7 @@ static void ejecuta_uno(ug_win_t *v, const char *ln) {
         }
     }
     {
-        int r = separa(&bad);
+        int r = separa(&bad, id);
         if (r == 1) {
             perr(43, "Par\xc3\xa1metro sin nombre antes del =.");
             return;

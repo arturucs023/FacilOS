@@ -120,8 +120,10 @@ static void prueba_enlaces_imgs(void) {
     ok(d.nseg >= 2, "enlaces-segs");
     suelta();
     ok(parsea("<p><a href=https://s/x>seguro</a></p>",
-        "http://a/") == 0, "enlace-https-no-nav");
-    ok(d.nenl == 0, "enlace-https-sin-idx");
+        "http://a/") == 0, "enlace-https-nav");
+    /* v2.4.3: el resolver acepta https (el navegador lo usa). */
+    ok(d.nenl == 1 && !u_strcmp(d.enl[0].url, "https://s/x"),
+       "enlace-https-idx");
     suelta();
     ok(parsea("<p><a>sin href</a></p>", "http://a/") == 0,
         "enlace-sin-href");
@@ -213,8 +215,8 @@ static void prueba_urls(void) {
         !u_strcmp(sal, "http://a/b/c?q=1"), "url-query");
     ok(u_html_resuelve_url("http://a/b/c", "#f", sal) == 0 &&
         !u_strcmp(sal, "http://a/b/c"), "url-frag");
-    ok(u_html_resuelve_url("http://a/b", "https://s/x", sal) == -2,
-        "url-https-no");
+    ok(u_html_resuelve_url("http://a/b", "https://s/x", sal) == 0 &&
+        !u_strcmp(sal, "https://s/x"), "url-https-si");
     ok(u_html_resuelve_url("http://a/b", "javascript:x()", sal) == -2,
         "url-js-no");
     ok(u_html_resuelve_url("http://a/b", "mailto:a@b", sal) == -2,
@@ -671,7 +673,9 @@ static void prueba_cablarga(void) {
         ok(q == -1, "cablarga-cl-rigida");
     }
     {
-        /* linea > U_HTTP_MAX_LIN (5000 B) sigue siendo error */
+        /* v2.4.3-browser: linea > U_HTTP_MAX_LIN (5000 B) se SALTA
+           entera (cabeceras tipo CSP de Wikipedia) y el resto de la
+           respuesta sigue; ya no es error. */
         static const char p1[] = "HTTP/1.0 200 OK\r\nX-Larga: ";
         static const char p2[] = "\r\n\r\nxx";
         int o = 0, i, nb = 0, q;
@@ -681,7 +685,7 @@ static void prueba_cablarga(void) {
         for (i = 0; p2[i]; i++) msg[o++] = (unsigned char)p2[i];
         u_http_res_inicia(&r);
         q = u_http_res_datos(&r, msg, o, cpo, (int)sizeof(cpo), &nb);
-        ok(q == -1, "cablarga-linea-tope");
+        ok(q == 0, "cablarga-linea-salta");
     }
 }
 

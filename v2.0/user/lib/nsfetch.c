@@ -75,7 +75,7 @@ static int https_pide_x(const char *url, const char *metodo,
     static br_x509_minimal_context xc;
     static unsigned char sem[64];
     if (!cuerpo || cap <= 0) return NSFETCH_E_URL;
-    if (!espera) espera = 6000u;
+    if (!espera) espera = 30000u;
     es_post = metodo && metodo[0] == 'P' && metodo[1] == 'O' &&
               metodo[2] == 'S' && metodo[3] == 'T' &&
               metodo[4] == 0;
@@ -89,9 +89,15 @@ static int https_pide_x(const char *url, const char *metodo,
         red_if_t rif;
         red_cfg_t cfg;
         for (i = 0; i < 32; i++) ((unsigned char *)&rif)[i] = 0;
-        if (u_red_interfaz(&rif) || !rif.presente) return NSFETCH_E_RED;
+        if (u_red_interfaz(&rif) || !rif.presente) {
+            *pdetalle = 901;
+            return NSFETCH_E_RED;
+        }
         for (i = 0; i < 16; i++) ((unsigned char *)&cfg)[i] = 0;
-        if (u_red_configurar_leer(&cfg) || !cfg.ip) return NSFETCH_E_RED;
+        if (u_red_configurar_leer(&cfg) || !cfg.ip) {
+            *pdetalle = 902;
+            return NSFETCH_E_RED;
+        }
     }
     if (u.es_ip) {
         ip = u.ip;
@@ -99,7 +105,13 @@ static int https_pide_x(const char *url, const char *metodo,
         u_dns_res_t dr;
         int i, kd;
         for (i = 0; i < 16; i++) ((unsigned char *)&dr)[i] = 0;
-        kd = u_dns_resuelve3(u.host, 0, 0, &dr, 10000u);
+        kd = u_dns_resuelve3(u.host, 0, 0, &dr,
+                             espera > 10000u ? 10000u : espera);
+        if (kd) {
+            /* v2.4.3-browser: reintento unico (DNS transitorio), corto */
+            u_dormir(150);
+            kd = u_dns_resuelve3(u.host, 0, 0, &dr, 2500u);
+        }
         if (kd) {
             *pdetalle = kd;
             return NSFETCH_E_DNS;
@@ -108,7 +120,16 @@ static int https_pide_x(const char *url, const char *metodo,
     }
     t0 = ahora();
     id = u_tcp_abrir(ip, u.puerto, 0);
-    if (id <= 0) return NSFETCH_E_RED;
+    if (id <= 0) {
+        /* v2.4.3-browser: un reintento de conexion (slirp puede
+           tardar en establecerla con servidores lejanos). */
+        u_dormir(400);
+        id = u_tcp_abrir(ip, u.puerto, 0);
+    }
+    if (id <= 0) {
+        *pdetalle = 903;
+        return NSFETCH_E_RED;
+    }
     {
         /* Misma forma que u_http_pide_x (GET/POST, Host con puerto
            no estandar, Connection: close, UA, Accept, Content-Length
@@ -311,7 +332,10 @@ static int https_pide_x(const char *url, const char *metodo,
         br_ssl_client_reset(&sc, u.host, 0);
     }
     u_http_res_inicia(h);
-    fin = t0 + espera;
+    /* v2.4.3-browser: espera en ms -> ticks (ahora() es 100 Hz).
+       Antes fin=t0+espera convertia 6 s en 60 s y una imagen lenta
+       bloqueaba el layout un minuto. */
+    fin = t0 + espera / 10u + 1u;
     for (;;) {
         unsigned st;
         if ((int)(ahora() - fin) >= 0) {
@@ -546,7 +570,7 @@ int nsfetch_get(const char *url, nsfetch_res_t *r) {
             int det = 0, rc;
             unsigned su = 0;
             rc = https_pide_x(cur, "GET", 0, 0, 0, HCUERPO,
-                                U_HTTP_MAX_CPO, 6000u, &h, &su, &det);
+                                U_HTTP_MAX_CPO, 30000u, &h, &su, &det);
             if (rc != NSFETCH_OK) {
                 r->detalle = det;
                 return rc;
@@ -581,10 +605,14 @@ int nsfetch_get(const char *url, nsfetch_res_t *r) {
 /* GET con galletas: como nsfetch_get pero manda Cookie del tarro y
    guarda los Set-Cookie de cada respuesta (incluidas las de las
    redirecciones intermedias). */
-int nsfetch_get_ck(const char *url, nsfetch_res_t *r) {
+int nsfetch_get_ck_to(const char *url, nsfetch_res_t *r, unsigned espera) {
     char cur[U_HTTP_MAX_URL + 1];
     int redir = 0, i = 0;
+    unsigned t_http = espera ? espera : 10000u;
+    unsigned t_tls = espera ? espera : 30000u;
     if (!url || !r) return NSFETCH_E_URL;
+    if (t_http > 120000u) t_http = 120000u;
+    if (t_tls > 120000u) t_tls = 120000u;
     r->cuerpo = (const char *)HCUERPO;
     r->tam = 0;
     r->codigo = 0;
@@ -612,7 +640,7 @@ int nsfetch_get_ck(const char *url, nsfetch_res_t *r) {
         if (u.esquema == 0) {
             int rc = u_http_trae_x(cur, "GET", extra, 0, 0, &h,
                                    HCUERPO, U_HTTP_MAX_CPO,
-                                   10000u);
+                                   t_http);
             if (rc < 0) {
                 r->detalle = -rc;
                 if (rc == -2 || rc == -1) return NSFETCH_E_URL;
@@ -624,7 +652,7 @@ int nsfetch_get_ck(const char *url, nsfetch_res_t *r) {
             int det = 0, rc;
             unsigned su = 0;
             rc = https_pide_x(cur, "GET", extra, 0, 0, HCUERPO,
-                              U_HTTP_MAX_CPO, 6000u, &h, &su, &det);
+                              U_HTTP_MAX_CPO, t_tls, &h, &su, &det);
             if (rc != NSFETCH_OK) {
                 r->detalle = det;
                 return rc;
@@ -655,6 +683,13 @@ int nsfetch_get_ck(const char *url, nsfetch_res_t *r) {
             cur[q] = 0;
         }
     }
+}
+
+/* Compatibilidad: timeout por defecto (10 s http / 30 s https; los
+   handshakes TLS reales en QEMU pasan de 6 s con sitios lentos, y
+   una pagina de 150K puede rozar los 20 s en esta emulacion). */
+int nsfetch_get_ck(const char *url, nsfetch_res_t *r) {
+    return nsfetch_get_ck_to(url, r, 0);
 }
 
 /* POST con galletas: una sola peticion sin seguir redirecciones.
@@ -693,7 +728,7 @@ int nsfetch_post_ck(const char *url, const unsigned char *post,
     comb[k] = 0;
     rc = nsfetch_trae_x(url, "POST", comb[0] ? comb : extra,
                         post, npost, &h, HCUERPO,
-                        U_HTTP_MAX_CPO, 6000u, &su, &det);
+                        U_HTTP_MAX_CPO, 12000u, &su, &det);
     if (rc != 0) {
         /* http: codigos lib (-1..); https: ya NSFETCH_* */
         if (rc == -1 || rc == -2) return NSFETCH_E_URL;

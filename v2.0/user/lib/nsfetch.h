@@ -27,6 +27,11 @@ int nsfetch_get(const char *url, nsfetch_res_t *r);
    Mismos codigos que nsfetch_get. */
 int nsfetch_get_ck(const char *url, nsfetch_res_t *r);
 
+/* v2.4.3-browser: igual que nsfetch_get_ck con espera maxima en ms
+   (0 = 10 s http / 30 s https). Para imagenes: 2500 ms. */
+int nsfetch_get_ck_to(const char *url, nsfetch_res_t *r,
+                      unsigned espera);
+
 /* POST con galletas (v2.8): igual, una sola peticion sin seguir
    redirecciones. extra son cabeceras "N: v\r\n" (p. ej.
    Content-Type) que viajan tras la Cookie. Mismos codigos que

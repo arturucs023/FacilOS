@@ -373,7 +373,7 @@ int u_dns_cache_viva(unsigned int ins, unsigned int ttl,
    Solo GET con Connection: close. Parser incremental y
    reutilizable (patron del codec DNS F6-D). */
 #define U_HTTP_MAX_URL 512     /* URL completa */
-#define U_HTTP_MAX_SEC 8192    /* seccion de cabeceras */
+#define U_HTTP_MAX_SEC 16384   /* seccion de cabeceras (v2.4.3: 8K->16K; Wikipedia ~9K con CSP) */
 #define U_HTTP_MAX_LIN 4096  /* linea de estado/cabecera (v2.5: 1024->4096; CSP real de DDG ~2K) */
 #define U_HTTP_MAX_CAB 32      /* cabeceras por respuesta */
 #define U_HTTP_MAX_CPO 262144   /* cuerpo acumulado (v2.4.3: 256K) */

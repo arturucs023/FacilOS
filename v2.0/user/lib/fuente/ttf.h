@@ -30,6 +30,12 @@ int ttf_ancho(const char *s, int n, int px);
 int ttf_texto(int x, int yb, const char *s, int n, int px,
               unsigned int color);
 
+/* Igual que ttf_texto pero engorda el glifo una columna por la
+   derecha con una dilatacion de la mascara (union, no doble
+   pasada): la negrita no deja sombra/ghost en cada letra. */
+int ttf_texto_fuerte(int x, int yb, const char *s, int n, int px,
+                     unsigned int color);
+
 /* Glifo en bruto (para pruebas): alfa 0..255 en pix[w*h].
    Devuelve 0 ok, -1 sin glifo/error, -2 vacio (espacio: sin tinta). */
 int ttf_glifo(unsigned cp, int px, unsigned char *alfa, int cap,

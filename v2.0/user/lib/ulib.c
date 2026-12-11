@@ -207,10 +207,14 @@ void *u_realloc(void *p, int n) {
     if (b->magic != UMAGIC) return 0;
     n = (n + 3) & ~3;
     if (b->tam >= n) return p;
-    /* crece en sitio si el vecino libre alcanza */
+    /* crece en sitio SOLO si el vecino libre es fisicamente contiguo
+       (la lista es LIFO: b->sig no tiene por que estar despues de b;
+       sin esta comprobacion se solapaba memoria ajena y se corrompia
+       el heap: hubbub/dom petaban en paginas reales). */
     {
         ubl_t *s = b->sig;
         if (s && s->magic == UMAGIC && s->libre &&
+            (char *)b + sizeof(ubl_t) + b->tam == (char *)s &&
             b->tam + (int)sizeof(ubl_t) + s->tam >= n) {
             int resto = b->tam + sizeof(ubl_t) + s->tam - n;
             b->tam = n;
@@ -1908,7 +1912,6 @@ static int http_linea_estado(u_http_res_t *r, const unsigned char *l,
 static int http_cab_guarda(u_http_res_t *r, const char *nom,
                            const char *val) {
     int k;
-    if (r->ncab >= U_HTTP_MAX_CAB) return -1;
     if (!http_iguales(nom, "content-length")) {
         unsigned int v;
         if (http_num(val, &v)) return -1;
@@ -1920,6 +1923,9 @@ static int http_cab_guarda(u_http_res_t *r, const char *nom,
         }
     }
     if (!http_iguales(nom, "transfer-encoding")) r->chunked = 1;
+    /* v2.4.3-browser: con el tarro lleno se deja de guardar (las de
+       framing ya quedaron procesadas arriba) en vez de abortar. */
+    if (r->ncab >= U_HTTP_MAX_CAB) return 0;
     for (k = 0; nom[k] && k + 1 < U_HTTP_NOM; k++)
         r->hnom[r->ncab][k] = nom[k];
     r->hnom[r->ncab][k] = 0;
@@ -1956,7 +1962,15 @@ static int http_cabeceras(u_http_res_t *r, int fin, int capcuerpo) {
             break;
         }
         if (http_hbuf[o] == ' ' || http_hbuf[o] == '\t') return -1;
-        if (e2 - o > U_HTTP_MAX_LIN) return -1;
+        if (e2 - o > U_HTTP_MAX_LIN) {
+            /* v2.4.3-browser: linea de cabecera gigantesca (p. ej.
+               Content-Security-Policy de Wikipedia, ~4,5K): se salta
+               entera en vez de abortar la respuesta. Las cabeceras
+               de framing (Content-Length/Transfer-Encoding) son
+               cortas por construccion, nunca caen aqui. */
+            o = e2 + 2;
+            continue;
+        }
         {
             int ck = http_cab_ok(http_hbuf + o, e2 - o, nom, val, &te);
             if (ck < 0) return -1;
@@ -2528,6 +2542,11 @@ static int http_trae_x(const char *url, const char *metodo,
         if (tmo > 30000) tmo = 30000;
         if (tmo < 100) tmo = 100;
         kd = u_dns_resuelve3(u.host, 0, 0, &dr, tmo);
+        if (kd && kd != -5) {
+            /* v2.4.3-browser: reintento unico (DNS transitorio) */
+            u_dormir(150);
+            kd = u_dns_resuelve3(u.host, 0, 0, &dr, tmo);
+        }
         if (kd == -3) return -3;
         if (kd == -5) return -5;
         if (kd) return -4;
@@ -3982,6 +4001,33 @@ static int html_attr(const unsigned char *pg, int ini, int fin,
     return -1;
 }
 
+/* v2.4.3-browser: origen "esquema://host[:puerto]" conservando el
+   esquema de la base (antes se forzaba http y salia http://host:443
+   al resolver relativas de una pagina https: el servidor respondia
+   400 al pedir TLS en claro). Puerto solo si no es el del esquema. */
+static int html_origen(const u_http_url_t *u, char *dst, int max) {
+    int t = 0, j = 0;
+    int def = (u->esquema == 1) ? 443 : 80;
+    const char *esq = (u->esquema == 1) ? "https" : "http";
+    while (esq[t] && t < max - 4) {
+        dst[t] = esq[t];
+        t++;
+    }
+    dst[t++] = ':';
+    dst[t++] = '/';
+    dst[t++] = '/';
+    while (u->host[j] && t < max - 8) dst[t++] = u->host[j++];
+    if (u->puerto && u->puerto != (unsigned short)def) {
+        char nb[12];
+        int r = 0;
+        dst[t++] = ':';
+        u_itoa((int)u->puerto, nb);
+        while (nb[r] && t < max - 1) dst[t++] = nb[r++];
+    }
+    dst[t] = 0;
+    return t;
+}
+
 int u_html_resuelve_url(const char *base, const char *ref,
                         char *sal) {
     u_http_url_t u;
@@ -4021,7 +4067,7 @@ int u_html_resuelve_url(const char *base, const char *ref,
                 q++;
             }
             esq[q] = 0;
-            if (!u_strcmp(esq, "http")) {
+            if (!u_strcmp(esq, "http") || !u_strcmp(esq, "https")) {
                 char tmp[U_HTML_URL + 32];
                 int j = 0;
                 while (ref + j < p && j < U_HTML_URL + 31) {
@@ -4047,30 +4093,10 @@ int u_html_resuelve_url(const char *base, const char *ref,
         return 0;
     }
     if (ref[0] == '?') {
-        t = 0;
-        while (u.host[t]) {
-            sal[t] = u.host[t];
-            t++;
-        }
         {
-            int j = 0, q = t;
+            int j = 0, pt;
             char pre[600];
-            int pt = 0;
-            pre[pt++] = 'h';
-            pre[pt++] = 't';
-            pre[pt++] = 't';
-            pre[pt++] = 'p';
-            pre[pt++] = ':';
-            pre[pt++] = '/';
-            pre[pt++] = '/';
-            while (u.host[j]) pre[pt++] = u.host[j++];
-            if (u.puerto != 80) {
-                char nb[12];
-                int r2 = 0;
-                pre[pt++] = ':';
-                u_itoa((int)u.puerto, nb);
-                while (nb[r2]) pre[pt++] = nb[r2++];
-            }
+            pt = html_origen(&u, pre, 600);
             j = 0;
             while (u.ruta[j] && pt < 590) pre[pt++] = u.ruta[j++];
             j = 0;
@@ -4078,29 +4104,14 @@ int u_html_resuelve_url(const char *base, const char *ref,
             pre[pt] = 0;
             if (u_http_url(pre, &u)) return -3;
             u_strcpy(sal, pre);
-            (void)q;
             return 0;
         }
     }
     {
         char pre[600];
-        int pt = 0, j;
-        pre[pt++] = 'h';
-        pre[pt++] = 't';
-        pre[pt++] = 't';
-        pre[pt++] = 'p';
-        pre[pt++] = ':';
-        pre[pt++] = '/';
-        pre[pt++] = '/';
+        int pt, j;
+        pt = html_origen(&u, pre, 600);
         j = 0;
-        while (u.host[j] && pt < 590) pre[pt++] = u.host[j++];
-        if (u.puerto != 80) {
-            char nb[12];
-            int r2 = 0;
-            pre[pt++] = ':';
-            u_itoa((int)u.puerto, nb);
-            while (nb[r2] && pt < 590) pre[pt++] = nb[r2++];
-        }
         if (ref[0] == '/') {
             j = 0;
             while (ref + j < p && ref[j] != '#' && pt < 599)

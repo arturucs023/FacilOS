@@ -24,11 +24,11 @@ void __main(void) {
  * Imagenes BMP/GIF (libnsbmp/nsgif) + PNG/JPEG propios (imgdec).
  * Sin JS, sin formularios (documentado). -p = resumen a consola. */
 
-#define NV_MAXTEXTO (64 * 1024)
+#define NV_MAXTEXTO (128 * 1024)
 #define NV_MAXFILAS 2048
 #define NV_MAXPILA 64
 #define NV_MAXTITULO 128
-#define NV_MAXCSS (24 * 1024)
+#define NV_MAXCSS (96 * 1024)
 #define NV_MAXURL 512
 #define NV_W 640
 #define NV_H 460
@@ -79,9 +79,12 @@ typedef struct {
     int sub;                   /* 1 = subrayado (enlaces) */
     int full;                  /* 1 = fondo a ancho completo */
     int al;                    /* 0 izq, 1 centro, 2 der */
-    int bd;                    /* 1 = negrita (doble pasada) */
+    int bd;                    /* 1 = negrita (mascara dilatada) */
+    int px;                    /* tamano de fuente de la fila */
+    int alto;                  /* alto de la fila en px */
 } nv_fila_t;
 static nv_fila_t NV_filas[NV_MAXFILAS];
+static int NV_fy[NV_MAXFILAS + 1];   /* y acumulada por fila */
 static int NV_nfilas = 0;
 static int NV_nestilos = 0;
 
@@ -281,7 +284,7 @@ static hubbub_error nv_tok(const hubbub_token *tk, void *pw) {
            tambien (v2.7: el layout lee type/name/value para
            formularios); el resto se ignora */
         if (id != T_BR && id != T_HR && id != T_IMG &&
-            id != T_LINK && id != T_INPUT)
+            id != T_LINK && id != T_INPUT && id != T_META)
             return HUBBUB_OK;
     }
     {
@@ -335,7 +338,12 @@ static hubbub_error nv_tok(const hubbub_token *tk, void *pw) {
                          at->name.ptr[2] == 'E') &&
                         (at->name.ptr[3] == 'f' ||
                          at->name.ptr[3] == 'F')) {
-                        if (id != T_A && id != T_LINK) continue;
+                        int es_base = (nb[0] == 'b' || nb[0] == 'B') &&
+                            (nb[1] == 'a' || nb[1] == 'A') &&
+                            (nb[2] == 's' || nb[2] == 'S') &&
+                            (nb[3] == 'e' || nb[3] == 'E') && !nb[4];
+                        if (id != T_A && id != T_LINK && !es_base)
+                            continue;
                         want = "href";
                     } else if (at->name.len == 3 &&
                                (at->name.ptr[0] == 's' ||
@@ -491,7 +499,7 @@ static int nv_nom_el(void *nodo, char *sal) {
     if (dom_node_get_node_name(n, &nm) != DOM_NO_ERR || !nm)
         return -1;
     p = dom_string_data(nm);
-    m = dom_string_length(nm);
+    m = dom_string_byte_length(nm);
     if (m > 15) m = 15;
     for (i = 0; i < m; i++) {
         unsigned char c = p[i];
@@ -529,7 +537,7 @@ static int nv_atributo(dom_node *n, const char *at, char *sal,
     }
     dom_string_unref(nm);
     p = dom_string_data(v);
-    m = dom_string_length(v);
+    m = dom_string_byte_length(v);
     if ((int)m > max - 1) m = (uint32_t)(max - 1);
     for (i = 0; i < m; i++) sal[i] = (char)p[i];
     sal[m] = 0;
@@ -1114,7 +1122,17 @@ static int NV_css_ok = 0;
    por especificidad; la cascada multi-hoja queda fuera. */
 static const char NV_UA_CSS[] =
     "a:link{color:#0000ee;text-decoration:underline}"
-    "b,strong,h1,h2,h3,h4,h5,h6{font-weight:bold}";
+    "b,strong,h1,h2,h3,h4,h5,h6{font-weight:bold}"
+    "h1{font-size:28px;margin-bottom:12px}"
+    "h2{font-size:22px;margin-bottom:10px}"
+    "h3{font-size:19px;margin-bottom:8px}"
+    "h4{font-size:17px;margin-bottom:6px}"
+    "h5{font-size:15px;margin-bottom:4px}"
+    "h6{font-size:14px;margin-bottom:4px}"
+    "p{margin-bottom:10px}"
+    "ul,ol,dl,blockquote,pre,table{margin-bottom:10px}"
+    "small{font-size:13px}"
+    "big{font-size:19px}";
 
 static css_error nv_css_res(void *pw, const char *base,
                             lwc_string *rel, lwc_string **abs) {
@@ -1230,6 +1248,9 @@ static void nv_colores(css_computed_style *st, int *fg, int *bg) {
 }
 
 /* ---- layout de texto ---- */
+/* v2.4.3-browser: tamano de fuente vigente (CSS font-size) y metrica
+   de la fila. Las filas miden distinto segun su tamano. */
+static int NV_px = 16;
 static char NV_titulo[NV_MAXTITULO];
 static int NV_fg = -1, NV_bg = -1;
 extern char fuente_datos[];
@@ -1274,6 +1295,8 @@ static int NV_sub = 0, NV_bgexp = 0, NV_al = 0, NV_b = 0;
 /* ultimo estilo calculado: decoracion, bg explicito, alineacion */
 static int NV_last_dec = 0, NV_last_bgexp = 0, NV_last_al = -1;
 static int NV_last_bold = 0, NV_last_fgset = 0;
+/* v2.4.3-browser: margen inferior/tamano de fuente del nodo (px). */
+static int NV_last_mb = 0, NV_last_px = 0;
 /* v2.9-flex/grid: display del ultimo nodo (1 = flex en fila,
    2 = cuadricula) y hueco entre items (-1 = sin fijar). */
 static int NV_last_disp = 0;
@@ -1283,7 +1306,7 @@ static int NV_gap = 16;
 
 /* enlaces (Hito 4): filas [f0,f1] -> URL navegable.
    Hito 6: columnas [c0,c1] del subrayado (celdas de texto). */
-#define NV_MAXENL 64
+#define NV_MAXENL 128
 typedef struct {
     int f0, f1, c0, c1;
     char url[256];
@@ -1340,7 +1363,12 @@ static int NV_nhist = 0, NV_ihist = -1;
 static char NV_base[NV_MAXURL + 1];
 static char NV_tmpurl[NV_MAXURL + 1];
 static char NV_red[64];
-static int NV_ult_cod = 0, NV_ult_tam = 0;
+static int NV_ult_cod = 0, NV_ult_tam = 0, NV_ult_det = 0;
+/* v2.4.3-browser: redireccion sin JS. <meta http-equiv="refresh"> y el
+   reto anti-bot de Marginalia (enlace con sst=) se siguen solos en
+   nv_navegar, max 2 saltos. */
+static char NV_meta_url[NV_MAXURL + 1];
+static int NV_meta_seg = 0;
 
 /* ---- imagenes (Hito 5): <img> BMP/GIF, pixeles en heap ---- */
 #define NV_MAXIMG 8
@@ -1353,6 +1381,11 @@ typedef struct {
 static nv_img_t NV_img[NV_MAXIMG];
 static int NV_nimg = 0;
 static int NV_ninline = 0;     /* elementos con style= aplicado */
+/* v2.4.3-browser: presupuesto de imagenes por pagina (10 ms ticks).
+   El texto es lo primero; una pagina con CDNs lentos no se queda
+   colgada segundos por cada <img>. */
+static unsigned NV_img_t0 = 0;
+static int NV_img_agotado = 0;
 
 static void nv_linea_nueva(void) {
     if (NV_nfilas >= NV_MAXFILAS) return;
@@ -1366,6 +1399,13 @@ static void nv_linea_nueva(void) {
     NV_filas[NV_nfilas].full = NV_bgexp > 0;
     NV_filas[NV_nfilas].al = NV_al;
     NV_filas[NV_nfilas].bd = NV_b > 0;
+    NV_filas[NV_nfilas].px = NV_px;
+    {
+        int a = ttf_alto_linea(NV_px);
+        if (a < 8) a = 8;
+        if (a > 64) a = 64;
+        NV_filas[NV_nfilas].alto = a;
+    }
 }
 
 static void nv_salto(void) {
@@ -1383,12 +1423,33 @@ static void nv_bloque(void) {
     if (NV_ntxt > NV_filas[NV_nfilas].ini)
         nv_salto();
     else {
+        int a;
         NV_filas[NV_nfilas].fg = NV_fg;
         NV_filas[NV_nfilas].bg = NV_bg;
         /* Hito 6: la fila vacia adopta el contexto del bloque */
         NV_filas[NV_nfilas].full = NV_bgexp > 0;
         NV_filas[NV_nfilas].al = NV_al;
+        /* v2.4.3-browser: la fila vacia adopta el tamano del bloque
+           (puede haber cambiado desde que se creo). */
+        NV_filas[NV_nfilas].px = NV_px;
+        a = ttf_alto_linea(NV_px);
+        if (a < 8) a = 8;
+        if (a > 64) a = 64;
+        if (NV_filas[NV_nfilas].alto < a)
+            NV_filas[NV_nfilas].alto = a;
     }
+}
+
+/* v2.4.3-browser: fila separadora del margen inferior de un bloque. */
+static void nv_espacio(int px) {
+    if (px <= 0 || NV_nfilas >= NV_MAXFILAS) return;
+    if (NV_ntxt > NV_filas[NV_nfilas].ini)
+        nv_salto();
+    if (NV_nfilas >= NV_MAXFILAS) return;
+    NV_filas[NV_nfilas].px = NV_px;
+    if (px > 64) px = 64;
+    NV_filas[NV_nfilas].alto = px;
+    nv_salto();
 }
 
 static int nv_ancho_linea(void) {
@@ -1399,7 +1460,7 @@ static int nv_ancho_linea(void) {
 static int nv_ancho_px(void) {
     int ini = NV_filas[NV_nfilas].ini;
     return ttf_ancho((const char *)NV_txt + ini, NV_ntxt - ini,
-                     NV_PX);
+                     NV_filas[NV_nfilas].px);
 }
 
 /* Ancho de los primeros n bytes de la fila f (n recortado). */
@@ -1410,7 +1471,7 @@ static int nv_ancho_hasta(int f, int n) {
     if (n > len) n = len;
     if (n < 0) n = 0;
     return ttf_ancho((const char *)NV_txt + NV_filas[f].ini, n,
-                     NV_PX);
+                     NV_filas[f].px);
 }
 
 /* Bytes de la fila f que caben en maxw sin partir UTF-8 (max 159). */
@@ -1425,7 +1486,8 @@ static int nv_ajusta(int f, int maxw) {
     hi = len;
     while (lo < hi) {
         mid = (lo + hi + 1) / 2;
-        w = ttf_ancho((const char *)NV_txt + ini, mid, NV_PX);
+        w = ttf_ancho((const char *)NV_txt + ini, mid,
+                      NV_filas[f].px);
         if (w <= maxw)
             lo = mid;
         else
@@ -1483,7 +1545,7 @@ static void nv_pon_byte(unsigned char c) {
     {
         int ini = NV_filas[NV_nfilas].ini;
         int w = ttf_ancho((const char *)NV_txt + ini,
-                          NV_ntxt - ini, NV_PX);
+                          NV_ntxt - ini, NV_filas[NV_nfilas].px);
         if (w > NV_wrap &&
             (!nv_cola_incompleta() || w > NV_wrap + 24)) {
             int j = nv_ultimo_car();
@@ -1814,9 +1876,18 @@ static void nv_imagen(dom_node *h) {
                          u_strlen(alt), 0);
         return;
     }
+    if (NV_img_t0 && (unsigned)u_ticks() - NV_img_t0 > 400u)
+        NV_img_agotado = 1;
+    if (NV_img_agotado || NV_nimg >= NV_MAXIMG) {
+        if (!nv_atributo(h, "alt", alt, (int)sizeof(alt)) &&
+            alt[0])
+            nv_pon_texto((const unsigned char *)alt,
+                         u_strlen(alt), 0);
+        return;
+    }
     if (!nv_resuelve(src, NV_tmpurl) && nv_es_url(NV_tmpurl)) {
         nsfetch_res_t r;
-        if (nsfetch_get_ck(NV_tmpurl, &r) == NSFETCH_OK &&
+        if (nsfetch_get_ck_to(NV_tmpurl, &r, 2500u) == NSFETCH_OK &&
             r.codigo == 200 && r.tam > 0) {
             int w = 0, hh = 0;
             unsigned char *rgb = 0;
@@ -1836,6 +1907,8 @@ static void nv_imagen(dom_node *h) {
                     if (NV_nfilas >= NV_MAXFILAS) break;
                     NV_filas[NV_nfilas].estilo = 3;
                     NV_filas[NV_nfilas].img = slot;
+                    /* banda de 16 px (el pintado usa el alto de fila) */
+                    NV_filas[NV_nfilas].alto = 16;
                     nv_salto();
                 }
                 return;
@@ -1856,7 +1929,9 @@ static void nv_lee_display(css_computed_style *st) {
     uint8_t gg;
     if (!st) return;
     dp = css_computed_display(st, false);
-    if (dp == CSS_DISPLAY_FLEX ||
+    if (dp == CSS_DISPLAY_NONE)
+        NV_last_disp = 3;
+    else if (dp == CSS_DISPLAY_FLEX ||
         dp == CSS_DISPLAY_INLINE_FLEX)
         NV_last_disp = 1;
     else if (dp == CSS_DISPLAY_GRID ||
@@ -1871,6 +1946,51 @@ static void nv_lee_display(css_computed_style *st) {
     }
 }
 
+/* v2.4.3-browser: longitud CSS -> px (solo unidades absolutas). */
+static int nv_lon_px(css_fixed v, css_unit u) {
+    int n = FIXTOINT(v);
+    switch (u) {
+    case CSS_UNIT_PX: break;
+    case CSS_UNIT_PT: n = (n * 96 + 36) / 72; break;
+    case CSS_UNIT_PC: n = (n * 16 + 6) / 12; break;
+    case CSS_UNIT_IN: n = n * 96; break;
+    case CSS_UNIT_CM: n = (n * 378 + 5) / 10; break;
+    case CSS_UNIT_MM: n = (n * 378 + 50) / 100; break;
+    default: return -1;
+    }
+    return n;
+}
+
+/* Lee font-size y margin-bottom del estilo calculado. */
+static void nv_metricas(css_computed_style *st) {
+    css_fixed len = 0;
+    css_unit u = CSS_UNIT_PX;
+    uint8_t fs, mb;
+    int n;
+    NV_last_px = 0;
+    NV_last_mb = 0;
+    if (!st) return;
+    fs = css_computed_font_size(st, &len, &u);
+    if (fs == CSS_FONT_SIZE_DIMENSION) {
+        n = nv_lon_px(len, u);
+        if (n >= 10) {
+            if (n > 40) n = 40;
+            NV_px = n;
+            NV_last_px = n;
+        }
+    }
+    len = 0;
+    u = CSS_UNIT_PX;
+    mb = css_computed_margin_bottom(st, &len, &u);
+    if (mb == CSS_MARGIN_SET) {
+        n = nv_lon_px(len, u);
+        if (n > 0) {
+            if (n > 32) n = 32;
+            NV_last_mb = n;
+        }
+    }
+}
+
 /* aplica el estilo CSS del nodo; actualiza NV_fg/NV_bg */
 static void nv_estilo_nodo(dom_node *n) {
     css_select_results *res = 0;
@@ -1881,6 +2001,8 @@ static void nv_estilo_nodo(dom_node *n) {
     NV_last_fgset = 0;
     NV_last_disp = 0;
     NV_last_gap = -1;
+    NV_last_mb = 0;
+    NV_last_px = 0;
     if (!NV_css_ok || !n) return;
     if (css_select_style(NV_ctx, n, &NV_uctx, &NV_media, 0,
                          &NV_sel, 0, &res) != CSS_OK || !res)
@@ -1922,6 +2044,8 @@ static void nv_estilo_nodo(dom_node *n) {
             (fw >= CSS_FONT_WEIGHT_600 &&
              fw <= CSS_FONT_WEIGHT_900))
             NV_last_bold = 1;
+        /* v2.4.3-browser: tamano de fuente y margen (layout real) */
+        nv_metricas(st);
         /* v2.9-flex/grid: display del nodo y hueco entre items. */
         nv_lee_display(st);
     }
@@ -1978,6 +2102,8 @@ static void nv_estilo_nodo(dom_node *n) {
                             }
                             /* v2.9: el estilo en linea tambien
                                fija display y hueco. */
+                            nv_metricas(ir->styles[
+                                CSS_PSEUDO_ELEMENT_NONE]);
                             nv_lee_display(ir->styles[
                                 CSS_PSEUDO_ELEMENT_NONE]);
                         }
@@ -2009,7 +2135,7 @@ static void nv_texto_hijo_n(dom_node *n, char *sal, int max, int pre,
                         (dom_characterdata *)h,
                         &ds) == DOM_NO_ERR && ds) {
                     const uint8_t *p = dom_string_data(ds);
-                    uint32_t m = dom_string_length(ds);
+                    uint32_t m = dom_string_byte_length(ds);
                     uint32_t i;
                     for (i = 0; i < m && t + 1 < max; i++) {
                         unsigned char c = p[i];
@@ -2483,7 +2609,7 @@ static void nv_texto_todo_n(dom_node *n, char *sal, int max,
                         (dom_characterdata *)h,
                         &ds) == DOM_NO_ERR && ds) {
                     const uint8_t *p = dom_string_data(ds);
-                    uint32_t m = dom_string_length(ds), i;
+                    uint32_t m = dom_string_byte_length(ds), i;
                     if (p) {
                         for (i = 0; i < m; i++) {
                             unsigned char c = p[i];
@@ -2538,7 +2664,7 @@ static int nv_ancho_sub(dom_node *n) {
     if (t < 0) t = 0;
     if (t > 511) t = 511;
     b[t] = 0;
-    return ttf_ancho(b, t, NV_PX);
+    return ttf_ancho(b, t, NV_px);
 }
 
 /* tipo de control de un <input> (misma tabla que nv_campo). */
@@ -2647,10 +2773,18 @@ static int nv_ancho_item(dom_node *n) {
 static void nv_flex_item(dom_node *it, int prof) {
     char nb[16];
     int id = T_OTRO, fg0 = NV_fg, bg0 = NV_bg;
+    int px0 = NV_px;
     int es_enl = 0, ienl = -1, ntxt0 = 0;
     int es_sub = 0, es_bold = 0;
     if (!nv_nom_el(it, nb)) id = nv_id_nom(nb);
     nv_estilo_nodo(it);
+    if (NV_last_disp == 3) {
+        /* item oculto por CSS: no pinta nada */
+        NV_fg = fg0;
+        NV_bg = bg0;
+        NV_px = px0;
+        return;
+    }
     if (NV_last_bold) {
         es_bold = 1;
         NV_b++;
@@ -2706,6 +2840,7 @@ static void nv_flex_item(dom_node *it, int prof) {
     if (es_bold) NV_b--;
     NV_fg = fg0;
     NV_bg = bg0;
+    NV_px = px0;
 }
 
 /* 1 si h es contenedor repartible (flex/grid): con hijos elemento
@@ -2724,7 +2859,7 @@ static int nv_es_reparto_tratable(dom_node *h) {
                         (dom_characterdata *)c,
                         &ds) == DOM_NO_ERR && ds) {
                     const uint8_t *p = dom_string_data(ds);
-                    uint32_t m = dom_string_length(ds), i;
+                    uint32_t m = dom_string_byte_length(ds), i;
                     int sucio = 0;
                     for (i = 0; p && i < m; i++) {
                         unsigned char ch = p[i];
@@ -2864,7 +2999,7 @@ static void nv_flex(dom_node *h, int prof) {
                    queda como hueco, sin partir el item). */
                 {
                     int npad = 0, cur, need, ns;
-                    int sp = ttf_avance(32, NV_PX);
+                    int sp = ttf_avance(32, NV_filas[NV_nfilas].px);
                     if (sp < 1) sp = 1;
                     cur = nv_ancho_px();
                     need = col - cur;
@@ -2902,7 +3037,7 @@ static void nv_flex(dom_node *h, int prof) {
    entera hacia abajo: nunca rebasa; el sobrante queda de hueco). */
 static void nv_rellena_hasta(int col) {
     int cur, need, ns;
-    int sp = ttf_avance(32, NV_PX);
+    int sp = ttf_avance(32, NV_filas[NV_nfilas].px);
     if (sp < 1) sp = 1;
     cur = nv_ancho_px();
     need = col - cur;
@@ -3008,6 +3143,99 @@ static void nv_grid(dom_node *h, int prof) {
     NV_wrap = lim0;
 }
 
+/* v2.4.3-browser: <meta http-equiv="refresh" content="N;url=...">.
+   Se guarda la primera (N <= 5 s) y nv_navegar la sigue sola; asi
+   funcionan las redirecciones sin JS de paginas antiguas y retos. */
+static void nv_meta_refresco(dom_node *n) {
+    char eq[24], ct[200];
+    int i = 0, seg = 0, hay = 0, q = 0;
+    char url[256];
+    if (NV_meta_url[0]) return;
+    if (nv_atributo(n, "http-equiv", eq, (int)sizeof(eq))) return;
+    while (eq[i]) {
+        char c = eq[i];
+        if (c >= 'A' && c <= 'Z') c += (char)('a' - 'A');
+        eq[i] = c;
+        i++;
+    }
+    if (u_strcmp(eq, "refresh")) return;
+    if (nv_atributo(n, "content", ct, (int)sizeof(ct))) return;
+    i = 0;
+    while (ct[i] == ' ') i++;
+    while (ct[i] >= '0' && ct[i] <= '9') {
+        seg = seg * 10 + (ct[i] - '0');
+        i++;
+        hay = 1;
+    }
+    if (!hay) return;
+    while (ct[i] == ' ' || ct[i] == ';' || ct[i] == '\t') i++;
+    if (!((ct[i] == 'u' || ct[i] == 'U') &&
+          (ct[i + 1] == 'r' || ct[i + 1] == 'R') &&
+          (ct[i + 2] == 'l' || ct[i + 2] == 'L') && ct[i + 3] == '='))
+        return;
+    i += 4;
+    if (ct[i] == '"' || ct[i] == '\'') {
+        char fin = ct[i++];
+        while (ct[i] && ct[i] != fin && q < 255) url[q++] = ct[i++];
+    } else {
+        while (ct[i] && ct[i] != ' ' && ct[i] != ';' && q < 255)
+            url[q++] = ct[i++];
+    }
+    url[q] = 0;
+    if (!url[0]) return;
+    if (nv_resuelve(url, NV_meta_url)) return;
+    NV_meta_seg = seg;
+}
+
+/* v2.4.3-browser: <head> no se recorre en el layout; un pre-paso
+   aplica el primer <base href> y el <meta refresh>. El <base> debe
+   fijarse ANTES de resolver los enlaces (por eso no basta el layout). */
+static int NV_base_fijada = 0;
+
+static void nv_aplica_base(dom_node *h) {
+    char hb[256], tb[NV_MAXURL + 1];
+    int z = 0;
+    if (NV_base_fijada) return;
+    if (nv_atributo(h, "href", hb, (int)sizeof(hb))) return;
+    if (nv_resuelve(hb, tb)) return;
+    while (tb[z] && tb[z] != '#' && z < NV_MAXURL) {
+        NV_base[z] = tb[z];
+        z++;
+    }
+    NV_base[z] = 0;
+    NV_base_fijada = 1;
+}
+
+static void nv_head_prep(dom_node *n, int prof) {
+    dom_node *h = 0;
+    if (!n || prof > 8) return;
+    if (dom_node_get_first_child(n, &h) != DOM_NO_ERR || !h) return;
+    for (;;) {
+        dom_node_type t = (dom_node_type)0;
+        if (dom_node_get_node_type(h, &t) == DOM_NO_ERR &&
+            t == DOM_ELEMENT_NODE) {
+            char nb[16];
+            if (!nv_nom_el(h, nb)) {
+                if (!u_strcmp(nb, "meta"))
+                    nv_meta_refresco(h);
+                else if (!u_strcmp(nb, "base"))
+                    nv_aplica_base(h);
+            }
+            if (prof < 8) nv_head_prep(h, prof + 1);
+        }
+        {
+            dom_node *s = 0;
+            if (dom_node_get_next_sibling(h, &s) != DOM_NO_ERR ||
+                !s) {
+                dom_node_unref(h);
+                break;
+            }
+            dom_node_unref(h);
+            h = s;
+        }
+    }
+}
+
 static void nv_recorre(dom_node *n, int prof) {
     dom_node *h = 0;
     if (!n || prof > 32) return;
@@ -3021,10 +3249,17 @@ static void nv_recorre(dom_node *n, int prof) {
                 int id;
                 if (!nv_nom_el(h, nb)) {
                     id = nv_id_nom(nb);
-                    if (id == T_SCRIPT || id == T_STYLE ||
+                    if (id == T_META) {
+                        /* v2.4.3-browser: refresco/redireccion sin JS */
+                        nv_meta_refresco(h);
+                    } else if (id == T_SCRIPT || id == T_STYLE ||
                         id == T_TITLE || id == T_HEAD ||
-                        id == T_META || id == T_LINK) {
+                        id == T_LINK) {
                         /* sin contenido visible */
+                    } else if (id == T_OTRO && !u_strcmp(nb, "base")) {
+                        /* v2.4.3-browser: <base href> (normalmente ya
+                           lo fijo nv_head_prep antes del layout). */
+                        nv_aplica_base(h);
                     } else if (nv_es_vacio(id)) {
                         if (id == T_BR)
                             nv_salto();
@@ -3035,13 +3270,26 @@ static void nv_recorre(dom_node *n, int prof) {
                                 nv_salto();
                             }
                         } else if (id == T_IMG) {
-                            nv_imagen(h);
+                            int px_i = NV_px, fg_i = NV_fg, bg_i = NV_bg;
+                            nv_estilo_nodo(h);
+                            if (NV_last_disp != 3)
+                                nv_imagen(h);
+                            NV_px = px_i;
+                            NV_fg = fg_i;
+                            NV_bg = bg_i;
                         } else if (id == T_INPUT) {
-                            nv_campo(h);
+                            int px_i = NV_px, fg_i = NV_fg, bg_i = NV_bg;
+                            nv_estilo_nodo(h);
+                            if (NV_last_disp != 3)
+                                nv_campo(h);
+                            NV_px = px_i;
+                            NV_fg = fg_i;
+                            NV_bg = bg_i;
                         }
                     } else {
                         int fg0 = NV_fg, bg0 = NV_bg;
                         int al0 = NV_al, ebg = 0, eal = -1;
+                        int px0 = NV_px, mb0 = 0;
                         int es_bloque = nv_es_bloque(id);
                         int es_enl = 0, ienl = -1, ntxt0 = 0;
                         int es_sub = 0, es_bold = 0, es_h = 0;
@@ -3051,9 +3299,26 @@ static void nv_recorre(dom_node *n, int prof) {
                         nv_estilo_nodo(h);
                         ebg = NV_last_bgexp;
                         eal = NV_last_al;
+                        mb0 = NV_last_mb;
+                        /* v2.4.3-browser: display:none oculta el
+                           subarbol entero (ni texto, ni enlace, ni
+                           formulario): muchas paginas esconden
+                           duplicados/menuses con esta regla. */
+                        int oculto = NV_last_disp == 3;
+                        if (oculto) {
+                            es_salta = 1;
+                            ebg = 0;
+                            eal = -1;
+                            mb0 = 0;
+                            NV_fg = fg0;
+                            NV_bg = bg0;
+                            NV_px = px0;
+                        }
                         if (NV_last_disp == 1) es_flex = 1;
                         else if (NV_last_disp == 2) es_grid = 1;
-                        if (NV_last_bold) {
+                        if (oculto)
+                            ;
+                        else if (NV_last_bold) {
                             es_bold = 1;
                             NV_b++;
                         }
@@ -3064,7 +3329,7 @@ static void nv_recorre(dom_node *n, int prof) {
                             if (eal >= 0) NV_al = eal;
                         }
                         /* Hito 4: registra el enlace (filas+f0..f1) */
-                        if (id == T_A) {
+                        if (!oculto && id == T_A) {
                             char href[256];
                             if (!nv_atributo(h, "href", href,
                                              (int)sizeof(href)) &&
@@ -3097,7 +3362,7 @@ static void nv_recorre(dom_node *n, int prof) {
                         }
                         /* v2.7: abre el formulario (action/method);
                            los <input> interiores se le asignan */
-                        if (id == T_FORM) {
+                        if (!oculto && id == T_FORM) {
                             char acc[NV_MAXURL + 1], met[16];
                             int fi = -1, w2 = 0;
                             if (NV_nforms < NV_MAXFORM) {
@@ -3176,25 +3441,25 @@ static void nv_recorre(dom_node *n, int prof) {
                             nv_grid(h, prof);
                             es_salta = 1;
                             es_reparto_hecho = 1;
-                        } else if (id == T_LI) {
+                        } else if (!oculto && id == T_LI) {
                             nv_bloque();
                             nv_pon_texto(
                                 (const unsigned char *)"  * ",
                                 4, 1);
-                        } else if (id == T_TEXTAREA) {
+                        } else if (!oculto && id == T_TEXTAREA) {
                             /* v2.7-fase2: bloque propio, no se
                                recorre (el texto ya es el valor) */
                             nv_area(h);
                             es_salta = 1;
-                        } else if (id == T_SELECT) {
+                        } else if (!oculto && id == T_SELECT) {
                             /* v2.7-fase2: cerrado, recoge opciones */
                             nv_lista(h);
                             es_salta = 1;
-                        } else if (id == T_BUTTON) {
+                        } else if (!oculto && id == T_BUTTON) {
                             /* v2.7-fase2: como enviar con etiqueta */
                             nv_boton(h);
                             es_salta = 1;
-                        } else if (es_bloque) {
+                        } else if (!oculto && es_bloque) {
                             nv_bloque();
                         }
                         {
@@ -3212,13 +3477,16 @@ static void nv_recorre(dom_node *n, int prof) {
                             NV_fg = fg1;
                             NV_bg = bg1;
                             NV_al = al1;
+                            NV_px = px0;
                         }
                         /* v2.7: cierra el formulario (los <input>
                            interiores ya quedaron asignados) */
                         if (es_form && NV_npila_form > 0)
                             NV_npila_form--;
-                        if (es_bloque && !es_reparto_hecho)
+                        if (!oculto && es_bloque && !es_reparto_hecho)
                             nv_salto();
+                        if (mb0 > 0)
+                            nv_espacio(mb0);
                         if (es_sub)
                             NV_sub--;
                         if (es_bold)
@@ -3254,7 +3522,7 @@ static void nv_recorre(dom_node *n, int prof) {
                         (dom_characterdata *)h,
                         &ds) == DOM_NO_ERR && ds) {
                     const uint8_t *p = dom_string_data(ds);
-                    uint32_t m = dom_string_length(ds);
+                    uint32_t m = dom_string_byte_length(ds);
                     if (p && m) {
                         int pre = 0;
                         /* PRE conserva saltos */
@@ -3303,8 +3571,8 @@ static nv_t NV_pu;
 /* v2.5: hojas externas <link rel="stylesheet"> (max 2, 6K cada una).
    Se traen tras el parse (el DOM ya esta en heap; nsfetch puede
    reusar su bufer estatico sin pisar la pagina). */
-#define NV_MAXLINK 2
-#define NV_LINKCAP 6144
+#define NV_MAXLINK 6
+#define NV_LINKCAP 24576
 static int NV_nlink;
 
 static void nv_css_link_uno(dom_node *h) {
@@ -3324,7 +3592,7 @@ static void nv_css_link_uno(dom_node *h) {
     if (nv_atributo(h, "href", href, (int)sizeof(href))) return;
     if (nv_resuelve(href, NV_tmpurl) || !nv_es_url(NV_tmpurl))
         return;
-    if (nsfetch_get_ck(NV_tmpurl, &r) != NSFETCH_OK) return;
+    if (nsfetch_get_ck_to(NV_tmpurl, &r, 6000u) != NSFETCH_OK) return;
     if (r.codigo < 200 || r.codigo > 299 || r.tam <= 0) return;
     n = r.tam > NV_LINKCAP ? NV_LINKCAP : r.tam;
     if (NV_pu.nestilo + n + 2 >= NV_MAXCSS) return;
@@ -3367,6 +3635,60 @@ static void nv_css_links(dom_node *n, int prof) {
     }
 }
 
+/* v2.4.3-browser: el prescan de charset de hubbub solo mira los
+   primeros 512 bytes; paginas como Wikipedia (con un <html class=...>
+   larguisimo antes del <meta>) caian a Windows-1252 y las tildes
+   UTF-8 se veian dobles ("Ãº"). Aqui escaneamos los primeros 4K
+   (la pagina ya esta entera en memoria) y forzamos solo lo seguro:
+   utf-8/ascii -> UTF-8; iso-8859-1/windows-1252 -> Windows-1252;
+   el resto: autodeteccion de hubbub (NULL). */
+static const char *nv_detecta_enc(const unsigned char *pg, int n) {
+    static const char *kw = "charset";
+    int lim, i, j;
+    if (!pg || n <= 0) return 0;
+    if (n >= 3 && pg[0] == 0xEF && pg[1] == 0xBB && pg[2] == 0xBF)
+        return "UTF-8";
+    lim = n < 4096 ? n : 4096;
+    for (i = 0; i + 7 < lim; i++) {
+        int ok = 1, v;
+        for (j = 0; j < 7; j++) {
+            char c = (char)pg[i + j];
+            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            if (c != kw[j]) { ok = 0; break; }
+        }
+        if (!ok) continue;
+        v = i + 7;
+        while (v < lim && (pg[v] == ' ' || pg[v] == '\t' ||
+                           pg[v] == '=' || pg[v] == '"' ||
+                           pg[v] == '\''))
+            v++;
+        {
+            char tok[24];
+            int t = 0;
+            while (v < lim && t < 23) {
+                char c = (char)pg[v];
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') || c == '-' || c == '_'))
+                    break;
+                if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+                tok[t++] = c;
+                v++;
+            }
+            tok[t] = 0;
+            if (!t) continue;
+            if (!u_strcmp(tok, "utf-8") || !u_strcmp(tok, "utf8") ||
+                !u_strcmp(tok, "ascii") || !u_strcmp(tok, "us-ascii"))
+                return "UTF-8";
+            if (!u_strcmp(tok, "iso-8859-1") ||
+                !u_strcmp(tok, "windows-1252") ||
+                !u_strcmp(tok, "latin1"))
+                return "Windows-1252";
+            return 0;    /* otro charset: que decida hubbub */
+        }
+    }
+    return 0;
+}
+
 /* procesa un documento completo; devuelve 0 ok */
 static int nv_procesa(const unsigned char *pg, int n) {
     dom_document *doc = 0;
@@ -3377,7 +3699,14 @@ static int nv_procesa(const unsigned char *pg, int n) {
     NV_nfilas = 0;
     NV_nestilos = 0;
     NV_titulo[0] = 0;
+    NV_meta_url[0] = 0;
+    NV_meta_seg = 0;
+    NV_base_fijada = 0;
     NV_ntab = 0;
+    /* v2.4.3-browser: destruir el contexto/hoja de la pagina anterior
+       ANTES de soltar sus cadenas internadas (si no, la destruccion
+       puede tocar lwc ya liberadas). */
+    nv_css_fin();
     NV_fg = -1;
     NV_bg = -1;
     NV_wrap = NV_MAXW;
@@ -3394,6 +3723,8 @@ static int nv_procesa(const unsigned char *pg, int n) {
     NV_bgexp = 0;
     NV_al = 0;
     NV_b = 0;
+    NV_px = NV_PX;
+    NV_fy[0] = 0;
     nv_img_libera();
     NV_css_ok = 0;
     nv_linea_nueva();
@@ -3415,7 +3746,10 @@ static int nv_procesa(const unsigned char *pg, int n) {
     NV_pu.titulo[0] = 0;
     NV_pu.ntitulo = 0;
     nv_empuja(&NV_pu, (dom_node *)doc, T_OTRO);
-    r = hubbub_parser_create(0, false, &ps);
+    {
+        const char *enc = nv_detecta_enc(pg, n);
+        r = hubbub_parser_create(enc, enc != 0, &ps);
+    }
     if (r != HUBBUB_OK || !ps) {
         dom_node_unref(doc);
         return -2;
@@ -3451,8 +3785,12 @@ static int nv_procesa(const unsigned char *pg, int n) {
     nv_sel_init();
     NV_nlink = 0;
     nv_css_links((dom_node *)doc, 0);
+    nv_head_prep((dom_node *)doc, 0);
     nv_css_ini(NV_pu.nestilo ? NV_pu.estilo : 0,
                NV_pu.nestilo);
+    /* v2.4.3-browser: presupuesto de imagenes desde el inicio del layout */
+    NV_img_t0 = (unsigned)u_ticks();
+    NV_img_agotado = 0;
     /* vuelca el arbol a filas de texto */
     nv_recorre((dom_node *)doc, 0);
     /* cierra la linea en curso */
@@ -3463,6 +3801,30 @@ static int nv_procesa(const unsigned char *pg, int n) {
             NV_filas[NV_nfilas].estilo == 0)
             NV_filas[NV_nfilas].estilo = 1;
         NV_nfilas++;
+    }
+    /* v2.4.3-browser: y acumulada de las filas (alturas variables). */
+    {
+        int i;
+        for (i = 0; i < NV_nfilas; i++) {
+            int a = NV_filas[i].alto;
+            if (a < 1) a = 1;
+            NV_fy[i + 1] = NV_fy[i] + a;
+        }
+    }
+    /* v2.4.3-browser: liberar libcss_node_data de cada nodo. Sin esto
+       se fuga por pagina y el heap de 1.8M se agota en 2-3 paginas
+       grandes (malloc NULL -> punteros basura en libdom/libcss). */
+    if (NV_css_ok && NV_ntab > 0) {
+        int i;
+        for (i = 0; i < NV_ntab; i++) {
+            if (NV_tabla[i].dato)
+                css_libcss_node_data_handler(&NV_sel,
+                    CSS_NODE_DELETED, 0, NV_tabla[i].nodo, 0,
+                    NV_tabla[i].dato);
+            NV_tabla[i].dato = 0;
+            NV_tabla[i].nodo = 0;
+        }
+        NV_ntab = 0;
     }
     dom_node_unref(doc);
     return r == HUBBUB_OK ? 0 : -3;
@@ -3595,6 +3957,7 @@ static int nv_cargar(const char *f) {
     if (nv_es_url(f)) {
         nsfetch_res_t r;
         int e = nsfetch_get_ck(f, &r);
+        NV_ult_det = r.detalle;
         if (e != NSFETCH_OK) return -10 - e;
         NV_ult_cod = r.codigo;
         NV_ult_tam = r.tam;
@@ -3761,6 +4124,20 @@ static int nv_modo_p(const char *resto) {
         nv_ok(!u_strcmp(NV_titulo, "ConCSS"), "csslink-titulo");
         nv_ok(NV_nestilos >= 2, "csslink-estilos");
         nv_ok(nv_contiene("Verde externo"), "csslink-texto");
+        /* v2.4.3-browser: display:none oculta el subarbol */
+        nv_ok(nv_pagina("http://10.0.2.2:18080/oculto") == 0,
+              "oculto-carga");
+        nv_ok(nv_contiene("VisibleUno") && nv_contiene("VisibleDos"),
+              "oculto-visibles");
+        nv_ok(!nv_contiene("SecretoOculto"), "oculto-inline");
+        nv_ok(!nv_contiene("SecretoClase"), "oculto-clase");
+        nv_ok(!nv_contiene("SecretoAnidado"), "oculto-anidado");
+        /* v2.4.3-browser: charset tras 512 B (tildes UTF-8) */
+        nv_ok(nv_pagina("http://10.0.2.2:18080/acentos") == 0,
+              "acentos-carga");
+        nv_ok(nv_contiene("Men\xc3\xba") &&
+              nv_contiene("\xc3\xb1" "and" "\xc3\xba"),
+              "acentos-utf8");
         /* v2.8: galletas (/galleta fija dos, /eco-cookie las devuelve) */
         nv_navegar("http://10.0.2.2:18080/galleta", 1);
         nv_ok(NV_tiene, "galleta-carga");
@@ -4245,6 +4622,58 @@ static int nv_modo_p(const char *resto) {
             }
             nv_ok(fa >= 0 && fa == fb, "flex-inline");
         }
+        /* v2.4.3-browser: redireccion sin JS (meta refresh) */
+        nv_navegar("http://10.0.2.2:18080/refresco", 1);
+        nv_ok(NV_tiene && !u_strcmp(NV_titulo, "Inicio Facil"),
+              "meta-refresh");
+        /* v2.4.3-browser: reto anti-bot (enlace sst) seguido solo */
+        nv_navegar("http://10.0.2.2:18080/reto", 1);
+        nv_ok(NV_tiene && nv_contiene("FacilBrowser"), "reto-sst");
+        /* v2.4.3-browser: <base href> para relativas */
+        {
+            static const char m1[] =
+                "<html><head><base href=\"http://10.0.2.2:18080/\">"
+                "</head><body><a href=\"pagina\">x</a></body></html>";
+            const char *b0 = "http://10.0.2.2:18080/otro/";
+            int z = 0;
+            while (b0[z]) {
+                NV_base[z] = b0[z];
+                z++;
+            }
+            NV_base[z] = 0;
+            nv_procesa((const unsigned char *)m1,
+                       (int)sizeof(m1) - 1);
+            nv_css_fin();
+            nv_ok(NV_nenl == 1 &&
+                  !u_strcmp(NV_enl[0].url,
+                            "http://10.0.2.2:18080/pagina"),
+                  "base-href");
+        }
+        /* v2.4.3-browser: relativas en https conservan esquema y
+           puerto (antes daban http://host:443 -> 400) */
+        {
+            char u[NV_MAXURL + 1];
+            const char *b1 = "https://a.example/dir/pagina";
+            const char *b2 = "https://a.example:8443/d/p";
+            int z = 0;
+            while (b1[z]) { NV_base[z] = b1[z]; z++; }
+            NV_base[z] = 0;
+            nv_ok(!nv_resuelve("otra", u) &&
+                  !u_strcmp(u, "https://a.example/dir/otra"),
+                  "url-rel-https");
+            nv_ok(!nv_resuelve("/raiz", u) &&
+                  !u_strcmp(u, "https://a.example/raiz"),
+                  "url-raiz-https");
+            nv_ok(!nv_resuelve("https://b.example/x", u) &&
+                  !u_strcmp(u, "https://b.example/x"),
+                  "url-abs-https");
+            z = 0;
+            while (b2[z]) { NV_base[z] = b2[z]; z++; }
+            NV_base[z] = 0;
+            nv_ok(!nv_resuelve("x", u) &&
+                  !u_strcmp(u, "https://a.example:8443/d/x"),
+                  "url-puerto-https");
+        }
         u_print("netsurf: ");
         nv_num(NV_pruebas);
         u_print(" pruebas ");
@@ -4544,8 +4973,24 @@ static void nv_ir(const char *texto) {
 static void nv_hist_ir(int d);
 static void nv_registra(const char *f, int rc, int empuja, int ms);
 
+/* v2.4.3-browser: el reto anti-bot de Marginalia ("Wait For A
+   Moment") trae un enlace /search?...&sst=... que da paso; se sigue
+   solo (la pagina lo haria con JavaScript). */
+static const char *nv_enlace_sst(void) {
+    int i, j;
+    for (i = 0; i < NV_nenl; i++) {
+        const char *u = NV_enl[i].url;
+        for (j = 0; u[j]; j++) {
+            if (u[j] == 's' && u[j + 1] == 's' &&
+                u[j + 2] == 't' && u[j + 3] == '=')
+                return u;
+        }
+    }
+    return 0;
+}
+
 static void nv_navegar(const char *f, int empuja) {
-    int rc, t0;
+    int rc, t0, saltos = 0;
     /* Hito 4: f puede aliasar NV_enl[i].url, que nv_cargar
        reconstruye; se copia a slot estable antes de cargar. */
     static char dest[NV_MAXURL + 1];
@@ -4572,8 +5017,36 @@ static void nv_navegar(const char *f, int empuja) {
     }
     NV_ult_cod = 0;
     NV_ult_tam = 0;
+    NV_ult_det = 0;
     t0 = u_ticks();
     rc = nv_cargar(f);
+    /* Redireccion sin JS: <meta refresh> <=5 s o reto sst de
+       Marginalia. Maximo 2 saltos para no encadenar bucles. */
+    while (rc == 0 && saltos < 2) {
+        const char *sig = 0;
+        int es_meta = 0;
+        if (NV_meta_url[0] && NV_meta_seg <= 5) {
+            sig = NV_meta_url;
+            es_meta = 1;
+        } else if (nv_contiene("barraged by queries") ||
+                   nv_contiene("Wait For A Moment")) {
+            sig = nv_enlace_sst();
+        }
+        if (!sig || !sig[0]) break;
+        {
+            int i = 0;
+            while (sig[i] && i < NV_MAXURL) {
+                dest[i] = sig[i];
+                i++;
+            }
+            dest[i] = 0;
+        }
+        /* consumido DESPUES de copiar (sig aliasa NV_meta_url) */
+        if (es_meta) NV_meta_url[0] = 0;
+        else u_dormir(1100);   /* el reto pide esperar 1 s */
+        saltos++;
+        rc = nv_cargar(dest);
+    }
     {
         int ms = (u_ticks() - t0) * 10;
         if (ms < 0) ms = 0;
@@ -4589,6 +5062,12 @@ static void nv_registra(const char *f, int rc, int empuja, int ms) {
         int p = 0, q;
         /* La bienvenida deja el foco en su casilla de busqueda. */
         NV_qfoco = !u_strcmp(f, NV_BIENV_URL);
+        if (NV_qfoco) {
+            /* casilla limpia al volver al inicio (sin texto rancio) */
+            NV_qpos = 0;
+            NV_qbuf[0] = 0;
+            NV_foco_barra = 0;   /* el foco va a la casilla */
+        }
         /* NV_red: "200 110B 30ms" | "fich 1234B 5ms" | "ERR ..." */
         if (rc == 0 && NV_ult_cod != 0) {
             u_itoa(NV_ult_cod, NV_red);
@@ -4623,19 +5102,45 @@ static void nv_registra(const char *f, int rc, int empuja, int ms) {
             NV_red[p++] = 's';
             NV_red[p] = 0;
         } else if (rc == -20) {
-            const char *t = "ERR 404";
+            const char *t = "ERR ";
             int k = 0;
             while (t[k] && k < 60) {
                 NV_red[k] = t[k];
                 k++;
             }
+            if (NV_ult_cod) {
+                char nb[12];
+                int z = 0;
+                u_itoa(NV_ult_cod, nb);
+                while (nb[z] && k < 60) NV_red[k++] = nb[z++];
+            } else {
+                NV_red[k++] = 'H';
+                NV_red[k++] = 'T';
+                NV_red[k++] = 'T';
+                NV_red[k++] = 'P';
+            }
             NV_red[k] = 0;
         } else {
             const char *t = "ERR red";
             int k = 0;
+            int e = -10 - rc;
+            if (e == NSFETCH_E_DNS) t = "ERR DNS";
+            else if (e == NSFETCH_E_URL) t = "ERR URL";
+            else if (e == NSFETCH_E_REDIR) t = "ERR redir";
+            else if (e == NSFETCH_E_CUERPO) t = "ERR tam";
             while (t[k] && k < 60) {
                 NV_red[k] = t[k];
                 k++;
+            }
+            /* v2.4.3-browser: codigo de detalle (BearSSL/red) tras
+               "ERR red": con el se distingue timeout (1), error TLS
+               (p. ej. 49/54) o error de parseo HTTP. */
+            if (e == NSFETCH_E_RED && NV_ult_det != 0 && k < 55) {
+                char nb[12];
+                int z = 0;
+                NV_red[k++] = ' ';
+                u_itoa(NV_ult_det < 0 ? -NV_ult_det : NV_ult_det, nb);
+                while (nb[z] && k < 60) NV_red[k++] = nb[z++];
             }
             NV_red[k] = 0;
         }
@@ -4664,12 +5169,26 @@ static void nv_registra(const char *f, int rc, int empuja, int ms) {
         NV_tiene = 0;
         NV_foco_enl = -1;
         NV_foco_campo = -1;
-        if (rc <= -10 && rc >= -19)
-            nv_pon_estado("error de red");
-        else if (rc == -20)
-            nv_pon_estado("pagina no encontrada");
-        else
+        if (rc <= -10 && rc >= -19) {
+            int e = -10 - rc;
+            if (e == NSFETCH_E_DNS)
+                nv_pon_estado("no se resuelve el nombre (DNS)");
+            else if (e == NSFETCH_E_URL)
+                nv_pon_estado("direccion no valida");
+            else if (e == NSFETCH_E_REDIR)
+                nv_pon_estado("demasiadas redirecciones");
+            else if (e == NSFETCH_E_CUERPO)
+                nv_pon_estado("pagina demasiado grande");
+            else
+                nv_pon_estado("no se pudo conectar (red/TLS)");
+        } else if (rc == -20) {
+            if (NV_ult_cod == 404)
+                nv_pon_estado("pagina no encontrada (404)");
+            else
+                nv_pon_estado("el servidor devolvio un error");
+        } else {
             nv_pon_estado("no se pudo cargar");
+        }
     }
     /* Hito 6: el contenido solo se compone en DRAW del servidor;
        el dibujo explicito no pega. Se pide un DRAW con TICK. */
@@ -4696,8 +5215,10 @@ static int nv_envia_post(const char *url, const char *qs) {
     NV_base[i] = 0;
     NV_ult_cod = 0;
     NV_ult_tam = 0;
+    NV_ult_det = 0;
     t0 = u_ticks();
     rc = nsfetch_post_ck(url, (const unsigned char *)qs, n, ct, &r);
+    NV_ult_det = r.detalle;
     if (rc != 0) return -10 - (rc < 0 ? -rc : rc);
     if (r.codigo < 200 || r.codigo > 299) return -20;
     NV_ult_cod = r.codigo;
@@ -4755,6 +5276,20 @@ static int nv_linea_fin(const char *v, int ini) {
     return i;
 }
 
+/* v2.4.3-browser: fila de contenido en la coordenada ly del cliente. */
+static int nv_fila_y(int ly) {
+    int base = NV_BAR_H + (nv_bienv() ? 92 : 0);
+    int rel = ly - base, f;
+    if (rel < 0) return -1;
+    for (f = NV_desplaza; f < NV_nfilas; f++) {
+        int y0 = NV_fy[f] - NV_fy[NV_desplaza];
+        int a = NV_filas[f].alto;
+        if (rel >= y0 && rel < y0 + a) return f;
+        if (y0 > rel) break;
+    }
+    return -1;
+}
+
 /* Origen en pantalla de la caja del campo en la fila f
    (0 ok, -1 no visible). Misma geometria que el pintado de filas
    (alineacion incluida). */
@@ -4768,12 +5303,9 @@ static int nv_campo_xy(int ci, int f, int *xo, int *yo) {
     if (f < 0 || f >= NV_nfilas) return -1;
     margen = nv_bienv() ? 92 : 0;
     rel = f - NV_desplaza;
-    {
-        int vis = (NV_v.h - NV_BAR_H - margen - NV_EST_H) / NV_FH;
-        if (vis < 1) vis = 1;
-        if (rel < 0 || rel >= vis) return -1;
-    }
-    y = NV_BAR_H + margen + rel * NV_FH;
+    if (rel < 0) return -1;
+    y = NV_BAR_H + margen + NV_fy[f] - NV_fy[NV_desplaza];
+    if (y >= NV_v.h - NV_EST_H) return -1;
     cw = NV_v.w - 14;
     if (cw < 80) cw = 80;
     x = 4;
@@ -4914,23 +5446,45 @@ static void nv_dibuja(void) {
     ug_boton(&NV_v, 88, 8, 36, 28, "R", UG_BOTON_NORMAL);
     ug_boton(&NV_v, 128, 8, 36, 28, "X", UG_BOTON_NORMAL);
     ug_boton(&NV_v, 168, 8, 36, 28, "H", UG_BOTON_NORMAL);
-    ug_campo(&NV_v, 212, 12, w - 212 - 68, NV_bar, NV_bpos,
-             NV_foco_barra);
+    ug_campo(&NV_v, 212, 12, w - 212 - 68, NV_bar,
+             NV_foco_barra ? NV_bpos : 0, NV_foco_barra);
     /* Ir con acento de marca */
     ug_relleno(&NV_v, w - 60, 8, 44, 28, T_ACENTO);
     ug_texto(&NV_v, w - 60 + 14, 8 + 6, "Ir", C_BLANCO);
     cw = w - 14;
     if (cw < 80) cw = 80;
     ch = h - NV_BAR_H - NV_EST_H;
-    if (ch < NV_FH) ch = NV_FH;
+    if (ch < 8) ch = 8;
     {
         /* En la bienvenida el panel de busqueda ocupa la parte
            superior; el contenido baja. */
         int margen = nv_bienv() ? 92 : 0;
+        int vh;
         ch -= margen;
-        if (ch < NV_FH) ch = NV_FH;
-        NV_vis = ch / NV_FH;
-        if (NV_vis < 1) NV_vis = 1;
+        if (ch < 8) ch = 8;
+        vh = ch;
+        /* v2.4.3-browser: filas de altura variable (tamano CSS). */
+        NV_vis = 0;
+        {
+            int f2, yy = 0, maxd = NV_nfilas;
+            while (maxd > 0) {
+                int a = NV_filas[maxd - 1].alto;
+                if (yy + a > vh) break;
+                maxd--;
+                yy += a;
+            }
+            if (maxd > NV_nfilas - 1) maxd = NV_nfilas - 1;
+            if (maxd < 0) maxd = 0;
+            if (NV_desplaza > maxd) NV_desplaza = maxd;
+            if (NV_desplaza < 0) NV_desplaza = 0;
+            yy = 0;
+            for (f2 = NV_desplaza; f2 < NV_nfilas; f2++) {
+                if (yy + NV_filas[f2].alto > vh) break;
+                yy += NV_filas[f2].alto;
+                NV_vis++;
+            }
+            if (NV_vis < 1) NV_vis = 1;
+        }
         if (margen) {
             int fx, fy, fw, bx, qx;
             char *hint = "Escribe una palabra y pulsa Intro";
@@ -4972,37 +5526,36 @@ static void nv_dibuja(void) {
     if (!NV_tiene) {
         ug_texto(&NV_v, 24, NV_BAR_H + 40, "netsurf",
                  NS_TITULO);
-        ug_texto(&NV_v, 24, NV_BAR_H + 40, "netsurf",
-                 NS_TITULO);
         ug_texto(&NV_v, 24, NV_BAR_H + 64,
                  NV_estado[0] ? NV_estado :
                  "Escribe una direccion y pulsa Intro.",
                  NS_TINTA);
-        ug_texto(&NV_v, 24, NV_BAR_H + 88,
+        if (NV_red[0])
+            ug_texto(&NV_v, 24, NV_BAR_H + 88, NV_red, NS_GRIS);
+        ug_texto(&NV_v, 24, NV_BAR_H + 88 + (NV_red[0] ? 24 : 0),
                  "Ej: http://info.cern.ch/ (sin TLS) o una busqueda.",
                  NS_GRIS);
-        ug_texto(&NV_v, 24, NV_BAR_H + 112,
+        ug_texto(&NV_v, 24, NV_BAR_H + 112 + (NV_red[0] ? 24 : 0),
                  "Intro=ir  R=recargar  H=inicio  Retroceso=barra",
                  NS_GRIS);
-        ug_texto(&NV_v, 24, NV_BAR_H + 136,
+        ug_texto(&NV_v, 24, NV_BAR_H + 136 + (NV_red[0] ? 24 : 0),
                  "Tab=enlace/campo  Sin JS.",
                  NS_GRIS);
     } else {
-        int maxd = NV_nfilas - NV_vis;
         char tmp[160];
-        if (maxd < 0) maxd = 0;
-        if (NV_desplaza > maxd) NV_desplaza = maxd;
-        if (NV_desplaza < 0) NV_desplaza = 0;
+        int ybase = NV_BAR_H + (nv_bienv() ? 92 : 0);
         for (i = 0; i < NV_vis; i++) {
             int f = NV_desplaza + i;
-            int y = NV_BAR_H + (nv_bienv() ? 92 : 0) + i * NV_FH,
-                q, k;
+            int y, fh, q, k;
             int x = 4, color = NS_TINTA;
             if (f >= NV_nfilas) break;
+            y = ybase + NV_fy[f] - NV_fy[NV_desplaza];
+            fh = NV_filas[f].alto;
+            if (fh < 8) fh = 8;
             if (NV_filas[f].estilo == 1) continue;
             if (NV_filas[f].estilo == 2) {
-                ug_linea(&NV_v, 4, y + NV_FH / 2, cw - 4,
-                         y + NV_FH / 2, C_GRIS);
+                ug_linea(&NV_v, 4, y + fh / 2, cw - 4,
+                         y + fh / 2, C_GRIS);
                 continue;
             }
             if (NV_filas[f].estilo == 3) {
@@ -5018,9 +5571,9 @@ static void nv_dibuja(void) {
                         NV_img[gi].w;
                     int yy, xx;
                     if (dh < 1) dh = 1;
-                    for (yy = 0; yy < NV_FH &&
-                         band * NV_FH + yy < dh; yy++) {
-                        int sy = (band * NV_FH + yy) *
+                    for (yy = 0; yy < fh &&
+                         band * fh + yy < dh; yy++) {
+                        int sy = (band * fh + yy) *
                             NV_img[gi].h / dh;
                         for (xx = 0; xx < dw &&
                              x + xx < cw - 4; xx++) {
@@ -5050,7 +5603,7 @@ static void nv_dibuja(void) {
                 color = NS_ENLACE;
             /* Hito 6: alineacion del bloque */
             if (NV_filas[f].al == 1 || NV_filas[f].al == 2) {
-                int wq = ttf_ancho(tmp, q, NV_PX);
+                int wq = ttf_ancho(tmp, q, NV_filas[f].px);
                 int disp = (cw - 8) - wq;
                 if (disp > 0)
                     x += NV_filas[f].al == 1 ? disp / 2 :
@@ -5059,12 +5612,12 @@ static void nv_dibuja(void) {
             if (NV_filas[f].bg >= 0) {
                 if (NV_filas[f].full) {
                     /* Hito 6: el bloque cubre todo el ancho */
-                    ug_relleno(&NV_v, 4, y, cw - 8, NV_FH,
+                    ug_relleno(&NV_v, 4, y, cw - 8, fh,
                                0x01000000 |
                                (NV_filas[f].bg & 0xFFFFFF));
                 } else {
-                    int wpx = ttf_ancho(tmp, q, NV_PX);
-                    ug_relleno(&NV_v, x, y, wpx, NV_FH,
+                    int wpx = ttf_ancho(tmp, q, NV_filas[f].px);
+                    ug_relleno(&NV_v, x, y, wpx, fh,
                                0x01000000 |
                                (NV_filas[f].bg & 0xFFFFFF));
                 }
@@ -5074,9 +5627,9 @@ static void nv_dibuja(void) {
                 NV_foco_enl < NV_nenl &&
                 f >= NV_enl[NV_foco_enl].f0 &&
                 f <= NV_enl[NV_foco_enl].f1) {
-                int wpx = ttf_ancho(tmp, q, NV_PX);
+                int wpx = ttf_ancho(tmp, q, NV_filas[f].px);
                 if (wpx < 8) wpx = 8;
-                ug_relleno(&NV_v, x, y, wpx, NV_FH,
+                ug_relleno(&NV_v, x, y, wpx, fh,
                            T_SELECCION);
                 color = 0xFFFFFF;
             }
@@ -5086,13 +5639,20 @@ static void nv_dibuja(void) {
                ug_* suma NV_v.ox/oy en recorta; ttf_texto va por
                sc_64 directo (absoluto), asi que se suma aqui. */
             if (q > 0) {
-                int yb = y + NV_asc + NV_v.oy;
+                int px = NV_filas[f].px;
+                int asc = ttf_ascenso(px);
+                int yb = y + asc + NV_v.oy;
                 int xa = x + NV_v.ox;
-                ttf_texto(xa, yb, tmp, q, NV_PX,
-                          (unsigned)color);
-                /* Hito 6: negrita por doble pasada */
-                if (NV_filas[f].bd)
-                    ttf_texto(xa + 1, yb, tmp, q, NV_PX,
+                /* Hito 6: negrita con mascara dilatada (sin sombra).
+                   v2.4.3-browser: la dilatacion solo engorda bien a
+                   >=20 px; a 16 px duplica los contornos finos (se lee
+                   borroso). Debajo se pinta normal: DejaVu ya es
+                   recia y los enlaces/titulos se distinguen igual. */
+                if (NV_filas[f].bd && NV_filas[f].px >= 20)
+                    ttf_texto_fuerte(xa, yb, tmp, q, px,
+                                     (unsigned)color);
+                else
+                    ttf_texto(xa, yb, tmp, q, px,
                               (unsigned)color);
             }
             /* Hito 6: subrayado por tramo de enlace */
@@ -5110,12 +5670,13 @@ static void nv_dibuja(void) {
                         if (xs < 0) xs = 0;
                         if (xe > q) xe = q;
                         if (xe > xs) {
+                            int asc = ttf_ascenso(NV_filas[f].px);
                             xspx = nv_ancho_hasta(f, xs);
                             xepx = nv_ancho_hasta(f, xe);
                             ug_linea(&NV_v, x + xspx,
-                                     y + NV_asc + 2,
+                                     y + asc + 2,
                                      x + xepx - 1,
-                                     y + NV_asc + 2, color);
+                                     y + asc + 2, color);
                         }
                     }
                 }
@@ -5136,13 +5697,21 @@ static void nv_dibuja(void) {
                 }
             }
         }
-        /* scrollbar */
+        /* scrollbar (alturas variables: se mide en px) */
         if (NV_nfilas > NV_vis) {
-            int th = NV_vis * NV_FH;
-            int tam = th * NV_vis / NV_nfilas;
-            int pos = th * NV_desplaza / NV_nfilas;
+            int base = NV_BAR_H + (nv_bienv() ? 92 : 0);
+            int vh = h - NV_EST_H - base;
+            int total = NV_fy[NV_nfilas];
+            int tam, pos;
+            if (vh < 8) vh = 8;
+            if (total < 1) total = 1;
+            tam = vh * vh / total;
             if (tam < 8) tam = 8;
-            ug_relleno(&NV_v, w - 8, NV_BAR_H + pos, 6, tam,
+            if (tam > vh) tam = vh;
+            pos = vh * NV_fy[NV_desplaza] / total;
+            if (pos < 0) pos = 0;
+            if (pos + tam > vh) pos = vh - tam;
+            ug_relleno(&NV_v, w - 8, base + pos, 6, tam,
                        C_GRIS);
         }
     }
@@ -5672,10 +6241,18 @@ static void nv_ev_raton(int lx, int ly, int bot, int rueda) {
             return;
         }
         if (lx >= NV_v.w - 12 && NV_nfilas > NV_vis) {
-            int th = NV_vis * NV_FH;
-            int rel = ly - NV_BAR_H;
-            int tam = th * NV_vis / NV_nfilas;
-            int pos = th * NV_desplaza / NV_nfilas;
+            int base = NV_BAR_H + (nv_bienv() ? 92 : 0);
+            int vh = NV_v.h - NV_EST_H - base;
+            int total = NV_fy[NV_nfilas];
+            int rel = ly - base, tam, pos;
+            if (vh < 8) vh = 8;
+            if (total < 1) total = 1;
+            tam = vh * vh / total;
+            if (tam < 8) tam = 8;
+            if (tam > vh) tam = vh;
+            pos = vh * NV_fy[NV_desplaza] / total;
+            if (pos + tam > vh) pos = vh - tam;
+            if (pos < 0) pos = 0;
             if (rel < pos)
                 NV_desplaza -= NV_vis;
             else if (rel > pos + tam)
@@ -5683,11 +6260,7 @@ static void nv_ev_raton(int lx, int ly, int bot, int rueda) {
             if (NV_desplaza < 0) NV_desplaza = 0;
         } else if (lx < NV_v.w - 12) {
             /* v2.7: clic en caja antes que en enlace */
-            int f = NV_desplaza +
-                (ly - NV_BAR_H - (nv_bienv() ? 92 : 0)) /
-                NV_FH, idx;
-            if ((ly - NV_BAR_H - (nv_bienv() ? 92 : 0)) < 0)
-                f = -1;
+            int f = nv_fila_y(ly), idx;
             if (f >= 0 && f < NV_nfilas) {
                 int cc = nv_campo_en_px(f, lx);
                 if (cc >= 0) {

@@ -595,7 +595,9 @@ for _nom, _fs, _u, *_g in _apps3:
     if _nom == "https":
         _tope = 524288
     if _nom == "netsurf":
-        _tope = 2359296  # 2,25 MB: suma la fuente DejaVu
+        # 3 MB (kernel admite plano+bss <= 4 MB; guardia en 0x600000).
+        # Suma DejaVu (~790K) + NetSurf (hubbub/dom/css) + 128K texto.
+        _tope = 3145728
         _ns1 = True
         _br = True
     if _nom == "t_font":

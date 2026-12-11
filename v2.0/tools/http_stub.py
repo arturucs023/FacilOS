@@ -64,6 +64,7 @@ Rutas:
   /estilo.css          : hoja externa (h1 azul + .x verde).
   /con-css             : pagina con <link rel=stylesheet>.
 """
+import os
 import socket
 import sys
 import threading
@@ -322,7 +323,44 @@ def atiende(cn):
                              [("Content-Type", "text/plain"),
                               ("Content-Length", str(len(body)))],
                              body))
-        elif path == "/pagina" or path == "/":
+        elif path == "/movie":
+            # fixture de desarrollo: pagina real guardada en build/
+            p = os.path.join(os.path.dirname(__file__), "..", "build",
+                             "movie.html")
+            try:
+                body = open(p, "rb").read()
+                cn.sendall(resp(200, "OK",
+                                 [("Content-Type", "text/html"),
+                                  ("Content-Length", str(len(body)))],
+                                 body))
+            except OSError:
+                body = b"<html><body>sin movie.html</body></html>"
+                cn.sendall(resp(404, "Not Found",
+                                 [("Content-Type", "text/html"),
+                                  ("Content-Length", str(len(body)))],
+                                 body))
+        elif path == "/refresco":
+            body = ("<html><head><title>Redirigiendo</title>"
+                    "<meta http-equiv=\"refresh\" "
+                    "content=\"1;url=/pagina\"></head><body>"
+                    "<p>Redirigiendo...</p></body></html>").encode("latin1")
+            cn.sendall(resp(200, "OK",
+                             [("Content-Type", "text/html"),
+                              ("Content-Length", str(len(body)))],
+                             body))
+        elif path == "/reto":
+            body = ("<html><head><title>Error</title></head><body>"
+                    "<h1>Wait For A Moment</h1>"
+                    "<p>The search engine is currently barraged by "
+                    "queries from bots</p>"
+                    "<p><a href=\"/pagina?sst=S-test\">this link</a></p>"
+                    "</body></html>").encode("latin1")
+            cn.sendall(resp(200, "OK",
+                             [("Content-Type", "text/html"),
+                              ("Content-Length", str(len(body)))],
+                             body))
+        elif path == "/pagina" or path == "/" or \
+                path.startswith("/pagina?"):
             body = ("<!DOCTYPE html><html><head>"
                     "<title>Inicio Facil</title></head><body>"
                     "<h1>FacilBrowser</h1>"
@@ -661,6 +699,32 @@ def atiende(cn):
                          [("Content-Type", "text/html"),
                           ("Content-Length", str(len(body)))],
                          body))
+        elif path == "/oculto":
+            body = ("<html><head><title>Oculto</title>"
+                    "<style>.oc{display:none}</style></head><body>"
+                    "<p>VisibleUno</p>"
+                    "<p style=\"display:none\">SecretoOculto</p>"
+                    "<p class=\"oc\">SecretoClase</p>"
+                    "<div style=\"display:none\">"
+                    "<p>SecretoAnidado</p></div>"
+                    "<p>VisibleDos</p>"
+                    "</body></html>").encode("latin1")
+            cn.sendall(resp(200, "OK",
+                             [("Content-Type", "text/html"),
+                              ("Content-Length", str(len(body)))],
+                             body))
+        elif path == "/acentos":
+            # meta charset tras >512 B de atributo (prescan de hubbub
+            # no lo ve): debe forzar UTF-8 nuestro escaneo de 4K.
+            body = ("<html class=\"" + "x" * 700 + "\"><head>"
+                    "<meta charset=\"UTF-8\"><title>Acentos</title>"
+                    "</head><body>"
+                    "<p>Menú rápido ñandú</p>"
+                    "</body></html>").encode("utf-8")
+            cn.sendall(resp(200, "OK",
+                             [("Content-Type", "text/html"),
+                              ("Content-Length", str(len(body)))],
+                             body))
         elif path == "/img-bmp":
             body = ("<html><head><title>Fotos2</title></head><body>"
                     "<h2>Fotos BMP+GIF</h2>"

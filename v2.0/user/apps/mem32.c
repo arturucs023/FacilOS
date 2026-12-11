@@ -64,6 +64,26 @@ int main(void) {
     }
     /* sbrk enorme: rechazado */
     ok(sys_memoria(64 * 1024 * 1024) < 0, "sbrk-enorme-no");
+    /* v2.4.3-browser: realloc no debe crecer sobre un bloque no
+       contiguo de la lista (corrompia el heap de hubbub/dom). */
+    {
+        unsigned char *ra = (unsigned char *)u_malloc(100);
+        unsigned char *rb = (unsigned char *)u_malloc(100);
+        unsigned char *rc = (unsigned char *)u_malloc(100);
+        unsigned char *nb = 0;
+        int k, bien = 1;
+        if (ra && rb && rc) {
+            for (k = 0; k < 100; k++) rc[k] = (unsigned char)(k ^ 0x5A);
+            u_free(ra);
+            nb = (unsigned char *)u_realloc(rb, 180);
+            if (nb)
+                for (k = 0; k < 100; k++)
+                    if (rc[k] != (unsigned char)(k ^ 0x5A)) bien = 0;
+        }
+        ok(ra && rb && rc && nb && bien, "realloc-no-invade");
+        if (nb) u_free(nb);
+        if (rc) u_free(rc);
+    }
     /* anomalias del nucleo a cero */
     ok(u_info_memoria2(w2) == 0, "info2-fin");
     ok(w2[4] == 0, "sin-doble-free");

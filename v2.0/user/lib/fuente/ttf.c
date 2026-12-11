@@ -707,7 +707,13 @@ static void tt_baja(const unsigned char *sub, int w2, int h2,
                 }
             }
             alfa[(unsigned)y * (unsigned)w + (unsigned)x] =
-                (unsigned char)((s * 255u + 2u) / 4u);
+                /* v2.4.3-browser: umbral duro en vez de alfa lineal.
+                   Sin hinting, la franja 64/128/191 se lee borrosa a
+                   16 px (y peor al escalar la ventana). Con umbral
+                   en s>=2 (<=25% de cobertura: apagado; >=50%: solido)
+                   el borde queda neto, al estilo de la clasica
+                   pantalla de bits: trazo mas grueso, cero halo. */
+                (unsigned char)(s >= 2 ? 255 : 0);
         }
     }
 }
@@ -928,8 +934,10 @@ int ttf_glifo(unsigned cp, int px, unsigned char *alfa, int cap,
     return 0;
 }
 
-int ttf_texto(int x, int yb, const char *s, int n, int px,
-              unsigned int color) {
+static unsigned char TT_bold[4096];
+
+static int tt_texto_ex(int x, int yb, const char *s, int n, int px,
+                       unsigned int color, int fuerte) {
     int i = 0, cx = x;
     unsigned cp;
     if (!F || !s || n <= 0 || px <= 0) return 0;
@@ -963,10 +971,38 @@ int ttf_texto(int x, int yb, const char *s, int n, int px,
         {
             int dx = cx + e->xoff, dy = yb - e->ytop;
             unsigned char *m = TT_pool + e->off;
-            if (e->w > 0 && e->h > 0)
-                u_mezcla(m, e->w, e->h, dx, dy, color);
+            if (e->w > 0 && e->h > 0) {
+                if (fuerte &&
+                    (e->w + 1) * e->h <= (int)sizeof(TT_bold)) {
+                    int yy, xx;
+                    for (yy = 0; yy < e->h; yy++) {
+                        const unsigned char *s2 = m + yy * e->w;
+                        unsigned char *d2 = TT_bold + yy * (e->w + 1);
+                        d2[0] = s2[0];
+                        for (xx = 1; xx < e->w; xx++) {
+                            unsigned char a = s2[xx - 1];
+                            unsigned char b = s2[xx];
+                            d2[xx] = a > b ? a : b;
+                        }
+                        d2[e->w] = s2[e->w - 1];
+                    }
+                    u_mezcla(TT_bold, e->w + 1, e->h, dx, dy, color);
+                } else {
+                    u_mezcla(m, e->w, e->h, dx, dy, color);
+                }
+            }
             cx += e->adv;
         }
     }
     return cx - x;
+}
+
+int ttf_texto(int x, int yb, const char *s, int n, int px,
+              unsigned int color) {
+    return tt_texto_ex(x, yb, s, n, px, color, 0);
+}
+
+int ttf_texto_fuerte(int x, int yb, const char *s, int n, int px,
+                     unsigned int color) {
+    return tt_texto_ex(x, yb, s, n, px, color, 1);
 }
