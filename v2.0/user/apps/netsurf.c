@@ -24,8 +24,8 @@ void __main(void) {
  * Imagenes BMP/GIF (libnsbmp/nsgif) + PNG/JPEG propios (imgdec).
  * Sin JS, sin formularios (documentado). -p = resumen a consola. */
 
-#define NV_MAXTEXTO (128 * 1024)
-#define NV_MAXFILAS 2048
+#define NV_MAXTEXTO (192 * 1024)
+#define NV_MAXFILAS 3072
 #define NV_MAXPILA 64
 #define NV_MAXTITULO 128
 #define NV_MAXCSS (96 * 1024)
@@ -175,6 +175,15 @@ typedef struct {
     int nestilo;
     char titulo[NV_MAXTITULO];
     int ntitulo;
+    /* v2.4.3-browser: poda del DOM en documentos grandes (ver
+       nv_poda_layout): maqueta y libera cada hijo del body/html al
+       cerrarse, para que el DOM no crezca con todo el documento. */
+    int poda;
+    int css_pend, css_lista;
+    dom_node *podar;
+    dom_node *raiz;
+    dom_node *cabeza;
+    int fg0c, bg0c, al0c, px0c, bgexp0c;
 } nv_t;
 
 static void nv_empuja(nv_t *e, dom_node *n, int tag) {
@@ -265,6 +274,24 @@ static hubbub_error nv_tok(const hubbub_token *tk, void *pw) {
                     HUBBUB_PARSER_CONTENT_MODEL, &prm);
             }
             return HUBBUB_OK;
+        }
+        /* v2.4.3-browser (poda): si este cierre cierra un hijo
+           directo de la raiz (body o html), marcarlo para maquetar y
+           liberar entre trozos (fuera de este callback). */
+        if (e->poda && e->css_lista && !e->podar) {
+            int ri = -1, k2, kk;
+            for (k2 = e->npila - 1; k2 >= 0; k2--)
+                if (e->tags[k2] == T_BODY) { ri = k2; break; }
+            if (ri < 0)
+                for (k2 = e->npila - 1; k2 >= 0; k2--)
+                    if (e->tags[k2] == T_HTML) { ri = k2; break; }
+            if (ri >= 0 && e->npila > ri + 1) {
+                kk = -1;
+                for (k2 = e->npila - 1; k2 >= 0; k2--)
+                    if (e->tags[k2] == id) { kk = k2; break; }
+                if (kk >= ri)
+                    e->podar = e->pila[ri + 1];
+            }
         }
         nv_cierra_hasta(e, id);
         return HUBBUB_OK;
@@ -406,6 +433,27 @@ static hubbub_error nv_tok(const hubbub_token *tk, void *pw) {
             if (!nv_es_vacio(id) &&
                 !tk->data.tag.self_closing)
                 nv_empuja(e, (dom_node *)el, id);
+            /* v2.4.3-browser (poda): raiz/cabeza y aviso de CSS lista
+               para inicializar en cuanto empiece el body. */
+            if (e->poda) {
+                if (id == T_HTML)
+                    e->raiz = (dom_node *)el;
+                else if (id == T_HEAD)
+                    e->cabeza = (dom_node *)el;
+                else if (id == T_BODY) {
+                    e->raiz = (dom_node *)el;
+                    e->css_pend = 1;
+                } else if (!e->css_lista && !e->css_pend &&
+                           padre == e->raiz &&
+                           id != T_TITLE && id != T_META &&
+                           id != T_LINK && id != T_STYLE &&
+                           id != T_SCRIPT && id != T_HEAD &&
+                           u_strcmp(nb, "base"))
+                    e->css_pend = 1;   /* body implicito (sin <body>) */
+                if (e->css_lista && padre == e->raiz &&
+                    tk->data.tag.self_closing)
+                    e->podar = (dom_node *)el;
+            }
         }
         dom_node_unref((dom_node *)el);
     }
@@ -462,6 +510,15 @@ static css_error nv_set_dato(void *pw, void *nodo, void *dato) {
     (void)pw;
     for (i = 0; i < NV_ntab; i++) {
         if (NV_tabla[i].nodo == nodo) {
+            NV_tabla[i].dato = dato;
+            return CSS_OK;
+        }
+    }
+    /* v2.4.3-browser: reutilizar huecos (la poda los deja al liberar
+       subarboles; sin esto, tras 512 nodos todo era CSS_NOMEM). */
+    for (i = 0; i < NV_ntab; i++) {
+        if (!NV_tabla[i].dato) {
+            NV_tabla[i].nodo = nodo;
             NV_tabla[i].dato = dato;
             return CSS_OK;
         }
@@ -1869,14 +1926,34 @@ static void nv_imagen(dom_node *h) {
     char src[256], alt[128];
     int i, dw, dh, R;
     nv_bloque();
-    if (nv_atributo(h, "src", src, (int)sizeof(src))) {
+    /* v2.4.3-browser: fuentes reales de imagen en la web actual:
+       src, y si falta o es data: (placeholder), data-src /
+       data-lazy-src / primer candidato de srcset. */
+    src[0] = 0;
+    if (nv_atributo(h, "src", src, (int)sizeof(src)) ||
+        !src[0] || (src[0] == 'd' && src[1] == 'a' && src[2] == 't' &&
+                    src[3] == 'a' && src[4] == ':')) {
+        src[0] = 0;
+        if (nv_atributo(h, "data-src", src, (int)sizeof(src)) ||
+            !src[0])
+            if (nv_atributo(h, "data-lazy-src", src,
+                            (int)sizeof(src)) || !src[0])
+                if (!nv_atributo(h, "srcset", src, (int)sizeof(src))) {
+                    int q = 0;
+                    while (src[q] && src[q] != ' ' && src[q] != ',' &&
+                           src[q] != '\t')
+                        q++;
+                    src[q] = 0;
+                }
+    }
+    if (!src[0]) {
         if (!nv_atributo(h, "alt", alt, (int)sizeof(alt)) &&
             alt[0])
             nv_pon_texto((const unsigned char *)alt,
                          u_strlen(alt), 0);
         return;
     }
-    if (NV_img_t0 && (unsigned)u_ticks() - NV_img_t0 > 400u)
+    if (NV_img_t0 && (unsigned)u_ticks() - NV_img_t0 > 900u)
         NV_img_agotado = 1;
     if (NV_img_agotado || NV_nimg >= NV_MAXIMG) {
         if (!nv_atributo(h, "alt", alt, (int)sizeof(alt)) &&
@@ -1887,7 +1964,7 @@ static void nv_imagen(dom_node *h) {
     }
     if (!nv_resuelve(src, NV_tmpurl) && nv_es_url(NV_tmpurl)) {
         nsfetch_res_t r;
-        if (nsfetch_get_ck_to(NV_tmpurl, &r, 2500u) == NSFETCH_OK &&
+        if (nsfetch_get_ck_to(NV_tmpurl, &r, 6000u) == NSFETCH_OK &&
             r.codigo == 200 && r.tam > 0) {
             int w = 0, hh = 0;
             unsigned char *rgb = 0;
@@ -3689,6 +3766,89 @@ static const char *nv_detecta_enc(const unsigned char *pg, int n) {
     return 0;
 }
 
+/* v2.4.3-browser: poda del DOM en documentos grandes.
+   Entre trozos de parseo (nunca dentro del callback de hubbub):
+   - al empezar el body: CSS (links ya en el DOM) + contexto raiz.
+   - al cerrarse un hijo de la raiz: se maqueta ese subarbol y se
+     descolga+libera, para que el DOM no acumule todo el documento.
+   En documentos pequenos no se usa (ruta de siempre). */
+static void nv_poda_datos(dom_node *n) {
+    dom_node *h = 0;
+    int i;
+    if (!n) return;
+    if (dom_node_get_first_child(n, &h) != DOM_NO_ERR) h = 0;
+    while (h) {
+        dom_node *s = 0;
+        nv_poda_datos(h);
+        if (dom_node_get_next_sibling(h, &s) != DOM_NO_ERR) s = 0;
+        dom_node_unref(h);
+        h = s;
+    }
+    for (i = 0; i < NV_ntab; i++) {
+        if (NV_tabla[i].nodo == (void *)n && NV_tabla[i].dato) {
+            css_libcss_node_data_handler(&NV_sel,
+                CSS_NODE_DELETED, 0, n, 0, NV_tabla[i].dato);
+            NV_tabla[i].dato = 0;
+            NV_tabla[i].nodo = 0;
+        }
+    }
+}
+
+static void nv_poda_css_init(void) {
+    nv_sel_init();
+    NV_nlink = 0;
+    nv_css_links((dom_node *)NV_pu.doc, 0);
+    nv_head_prep((dom_node *)NV_pu.doc, 0);
+    nv_css_ini(NV_pu.nestilo ? NV_pu.estilo : 0, NV_pu.nestilo);
+    NV_pu.css_lista = 1;
+    NV_pu.css_pend = 0;
+    NV_img_t0 = (unsigned)u_ticks();
+    NV_img_agotado = 0;
+    NV_fg = -1;
+    NV_bg = -1;
+    NV_al = 0;
+    NV_px = NV_PX;
+    if (NV_pu.raiz)
+        nv_estilo_nodo(NV_pu.raiz);
+    NV_pu.fg0c = NV_fg;
+    NV_pu.bg0c = NV_bg;
+    NV_pu.al0c = NV_last_al >= 0 ? NV_last_al : 0;
+    NV_pu.px0c = NV_px;
+    NV_pu.bgexp0c = NV_last_bgexp ? 1 : 0;
+}
+
+static void nv_poda_layout(void) {
+    dom_node *raiz = NV_pu.raiz, *h = 0;
+    if (!raiz || !NV_pu.podar) return;
+    /* Solo con la pila en la raiz: si hay un hijo abierto, descolgar
+       liberaria el nodo que el parser sigue usando. Se reintenta
+       entre trozos mas tarde (o lo maqueta el recorrido final). */
+    if (nv_cima(&NV_pu) != raiz) return;
+    NV_fg = NV_pu.fg0c;
+    NV_bg = NV_pu.bg0c;
+    NV_al = NV_pu.al0c;
+    NV_px = NV_pu.px0c;
+    NV_bgexp = NV_pu.bgexp0c;
+    NV_sub = 0;
+    NV_b = 0;
+    nv_recorre(raiz, 0);
+    if (dom_node_get_first_child(raiz, &h) != DOM_NO_ERR) h = 0;
+    while (h) {
+        dom_node *s = 0, *viejo = 0;
+        int es_cabeza = (h == NV_pu.cabeza);
+        if (dom_node_get_next_sibling(h, &s) != DOM_NO_ERR) s = 0;
+        if (!es_cabeza) {
+            nv_poda_datos(h);
+            if (dom_node_remove_child(raiz, h, &viejo) == DOM_NO_ERR &&
+                viejo)
+                dom_node_unref(viejo);
+        }
+        dom_node_unref(h);
+        h = s;
+    }
+    NV_pu.podar = 0;
+}
+
 /* procesa un documento completo; devuelve 0 ok */
 static int nv_procesa(const unsigned char *pg, int n) {
     dom_document *doc = 0;
@@ -3765,12 +3925,46 @@ static int nv_procesa(const unsigned char *pg, int n) {
         r = hubbub_parser_setopt(ps, HUBBUB_PARSER_ERROR_HANDLER,
                                  &prm);
     }
-    if (r == HUBBUB_OK && n > 0)
-        r = hubbub_parser_parse_chunk(ps, pg, (size_t)n);
+    /* v2.4.3-browser: poda del DOM en documentos grandes: parsear por
+       trozos y, entre trozos, maquetar+liberar los hijos de la raiz
+       ya cerrados. La copia es propia porque ese layout pide
+       imagenes/CSS por nsfetch (reutiliza HCUERPO, donde vive pg). */
+    NV_pu.poda = n > 262144;
+    if (r == HUBBUB_OK && n > 0) {
+        if (NV_pu.poda) {
+            unsigned char *copia =
+                (unsigned char *)u_malloc((unsigned)n);
+            if (!copia) {
+                NV_pu.poda = 0;
+                r = hubbub_parser_parse_chunk(ps, pg, (size_t)n);
+            } else {
+                int cur = 0;
+                for (cur = 0; cur < n; cur++) copia[cur] = pg[cur];
+                cur = 0;
+                while (cur < n) {
+                    int trozo = n - cur;
+                    if (trozo > 16384) trozo = 16384;
+                    r = hubbub_parser_parse_chunk(ps, copia + cur,
+                                                  (size_t)trozo);
+                    cur += trozo;
+                    if (r != HUBBUB_OK) break;
+                    if (NV_pu.css_pend && !NV_pu.css_lista)
+                        nv_poda_css_init();
+                    if (NV_pu.podar && NV_pu.css_lista)
+                        nv_poda_layout();
+                }
+                u_free(copia);
+            }
+        } else {
+            r = hubbub_parser_parse_chunk(ps, pg, (size_t)n);
+        }
+    }
     if (r == HUBBUB_OK)
         r = hubbub_parser_completed(ps);
     hubbub_parser_destroy(ps);
     NV_pu.ps = 0;
+    if (NV_pu.poda && NV_pu.css_lista)
+        nv_poda_layout();   /* ultimo lote cerrado, si la pila quedo en la raiz */
     /* titulo */
     {
         int i = 0;
@@ -3781,16 +3975,18 @@ static int nv_procesa(const unsigned char *pg, int n) {
         NV_titulo[i] = 0;
     }
     /* CSS del <style> + <link rel=stylesheet> (si falla,
-       sigue sin estilos) */
-    nv_sel_init();
-    NV_nlink = 0;
-    nv_css_links((dom_node *)doc, 0);
-    nv_head_prep((dom_node *)doc, 0);
-    nv_css_ini(NV_pu.nestilo ? NV_pu.estilo : 0,
-               NV_pu.nestilo);
-    /* v2.4.3-browser: presupuesto de imagenes desde el inicio del layout */
-    NV_img_t0 = (unsigned)u_ticks();
-    NV_img_agotado = 0;
+       sigue sin estilos). En poda ya se hizo al empezar el body. */
+    if (!NV_pu.css_lista) {
+        nv_sel_init();
+        NV_nlink = 0;
+        nv_css_links((dom_node *)doc, 0);
+        nv_head_prep((dom_node *)doc, 0);
+        nv_css_ini(NV_pu.nestilo ? NV_pu.estilo : 0,
+                   NV_pu.nestilo);
+        /* presupuesto de imagenes desde el inicio del layout */
+        NV_img_t0 = (unsigned)u_ticks();
+        NV_img_agotado = 0;
+    }
     /* vuelca el arbol a filas de texto */
     nv_recorre((dom_node *)doc, 0);
     /* cierra la linea en curso */
@@ -4138,6 +4334,10 @@ static int nv_modo_p(const char *resto) {
         nv_ok(nv_contiene("Men\xc3\xba") &&
               nv_contiene("\xc3\xb1" "and" "\xc3\xba"),
               "acentos-utf8");
+        /* v2.4.3-browser: pagina >512K carga truncada, no ERR tam */
+        nv_ok(nv_pagina("http://10.0.2.2:18080/enorme") == 0,
+              "enorme-carga");
+        nv_ok(nv_contiene("PrincipioEnorme"), "enorme-texto");
         /* v2.8: galletas (/galleta fija dos, /eco-cookie las devuelve) */
         nv_navegar("http://10.0.2.2:18080/galleta", 1);
         nv_ok(NV_tiene, "galleta-carga");

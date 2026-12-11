@@ -1989,8 +1989,11 @@ static int http_cabeceras(u_http_res_t *r, int fin, int capcuerpo) {
         r->tiene_cl = 0;
         r->content_length = 0;
     } else if (r->tiene_cl && r->content_length > (unsigned int)capcuerpo) {
-        r->err = -8;
-        return -1;
+        /* v2.4.3-browser: pagina mayor que el bufer: se sigue como
+           cuerpo por cierre y el fetch trunca al llenar (antes -8:
+           "pagina demasiado grande" sin mostrar nada). */
+        r->tiene_cl = 0;
+        r->content_length = 0;
     }
     if ((r->codigo >= 100 && r->codigo < 200) || r->codigo == 204 ||
         r->codigo == 304) {

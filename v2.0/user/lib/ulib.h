@@ -376,7 +376,7 @@ int u_dns_cache_viva(unsigned int ins, unsigned int ttl,
 #define U_HTTP_MAX_SEC 16384   /* seccion de cabeceras (v2.4.3: 8K->16K; Wikipedia ~9K con CSP) */
 #define U_HTTP_MAX_LIN 4096  /* linea de estado/cabecera (v2.5: 1024->4096; CSP real de DDG ~2K) */
 #define U_HTTP_MAX_CAB 32      /* cabeceras por respuesta */
-#define U_HTTP_MAX_CPO 262144   /* cuerpo acumulado (v2.4.3: 256K) */
+#define U_HTTP_MAX_CPO 524288   /* cuerpo acumulado (v2.4.3: 256K->512K; agora.xtec ~295K) */
 #define U_HTTP_NOM 64          /* nombre de cabecera */
 #define U_HTTP_VAL 256         /* valor de cabecera */
 /* v2.4.4 jar de cookies (solo memoria, sin disco): por proceso

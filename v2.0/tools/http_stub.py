@@ -725,6 +725,32 @@ def atiende(cn):
                              [("Content-Type", "text/html"),
                               ("Content-Length", str(len(body)))],
                              body))
+        elif path == "/enorme":
+            # >512K (tope de cuerpo): debe cargar truncada, no error
+            body = ("<html><head><title>Enorme</title></head>"
+                    "<body><p>PrincipioEnorme</p>" +
+                    "<p>relleno x</p>\n" * 50000 +
+                    "</body></html>").encode("latin1")
+            cn.sendall(resp(200, "OK",
+                             [("Content-Type", "text/html"),
+                              ("Content-Length", str(len(body)))],
+                             body))
+        elif path == "/agora":
+            # fixture local: pagina real de agora.xtec.cat guardada
+            p = os.path.join(os.path.dirname(__file__), "..", "build",
+                             "agora.html")
+            try:
+                body = open(p, "rb").read()
+                cn.sendall(resp(200, "OK",
+                                 [("Content-Type", "text/html"),
+                                  ("Content-Length", str(len(body)))],
+                                 body))
+            except OSError:
+                body = b"<html><body>sin agora.html</body></html>"
+                cn.sendall(resp(404, "Not Found",
+                                 [("Content-Type", "text/html"),
+                                  ("Content-Length", str(len(body)))],
+                                 body))
         elif path == "/img-bmp":
             body = ("<html><head><title>Fotos2</title></head><body>"
                     "<h2>Fotos BMP+GIF</h2>"

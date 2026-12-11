@@ -33,9 +33,12 @@ Sin JavaScript. Todo lo de red/cifrado es la pila propia de FacilOS
   **Tamanos de fuente reales** (`font-size` en px/pt/%, filas con
   altura variable) y `margin-bottom` (max 32 px por bloque): los
   titulares ya no ocupan lo mismo que el parrafo.
-- **Imagenes**: BMP/GIF (libnsbmp/nsgif) y PNG/JPEG con decodificador
-  propio entero; max 8 por pagina y **presupuesto de 4 s por pagina**
-  (si un CDN tarda, el texto ya esta puesto y se omite el resto).
+- **Imagenes**: BMP/GIF (libnsbmp/nsgif) y PNG/JPEG baseline con
+  decodificador propio entero; max 8 por pagina y **presupuesto de
+  9 s por pagina** con 6 s por imagen (si un CDN tarda, el texto ya
+  esta puesto y se omite el resto). Fuentes: `src`, `data-src`,
+  `data-lazy-src` o primer candidato de `srcset`. **JPEG progresivo
+  (SOF2) no soportado**: esas fotos salen como texto alt.
 - **HTTPS**: BearSSL TLS 1.2 con SNI y 42 raices reales + CA de test.
 - **Errores en castellano** con codigo (`ERR DNS`, `ERR 404`,
   `ERR red`, `ERR tam`, ...) y estado de red (`200 21995B 30ms`).
@@ -45,8 +48,15 @@ Sin JavaScript. Todo lo de red/cifrado es la pila propia de FacilOS
 - Sin JavaScript: paginas que solo pintan con JS se ven vacias o con
   su aviso; los retos tipo Cloudflare no se resuelven.
 - TLS 1.2 (no 1.3); algun sitio moderno puede exigir 1.3.
-- Cuerpo HTTP <= 256K; texto extraido <= 128K (se trunca, no se
-  rompe); <= 128 enlaces y <= 8 imagenes por pagina.
+- Cuerpo HTTP <= 512K; **si la pagina es mayor se trunca y se muestra
+  lo que cabe** (antes: `ERR tam` sin nada); texto extraido <= 192K
+  y <= 3072 filas (se trunca, no se rompe); <= 128 enlaces y <= 8
+  imagenes por pagina.
+- **Poda del DOM** en documentos >256K: se parsea por trozos y, entre
+  trozos, cada hijo cerrado de body/html se maqueta y se libera
+  (con su `libcss_node_data`), para que el DOM no acumule el
+  documento entero. El CSS se fija al empezar el body (`<style>`/
+  `<link>` tardios ya no aplican en ese modo).
 - Sin descargas (un enlace a PDF/ZIP se intenta como HTML).
 - `@media` se evalua con 640x460 fijos; charset se detecta por el
   parser (UTF-8 en la practica).
@@ -108,20 +118,21 @@ Sin JavaScript. Todo lo de red/cifrado es la pila propia de FacilOS
 
 ## Pruebas
 
-- `netsurf -p` (bateria sin ventana, sirve `http_stub.py`): **94
+- `netsurf -p` (bateria sin ventana, sirve `http_stub.py`): **96
   pruebas, 0 fallos** en QEMU. Incluye carga, titulo, entidades, CSS
   (tag/clase/inline/externa), galletas, enlaces (abs/raiz/rel/padre/
   https), historial, formularios GET/POST y fase 2, flex/grid, cajas,
   imagenes BMP/GIF, hoja UA, `meta-refresh`, `reto-sst`, `base-href`,
   resolucion de URLs https relativas/absolutas/puerto, `display:none`
-  y tildes UTF-8 tras meta >512 B.
+  y tildes UTF-8 tras meta >512 B, y pagina de ~700K truncada con
+  poda del DOM (`enorme-*`).
 - `mem32`: 16 pruebas 0 fallos, incluida la regresion de `realloc`.
 - GUI: busqueda real en Marginalia (reto `sst` seguido solo) con
   resultados y clic en enlace; Wikipedia ES carga (cabeceras CSP
   gigantescas toleradas) con las tildes correctas.
 - FULL (2026-12-11): todo en verde (t1_lib 258, tutf8 26, mem32 16,
   t_cpp 18, t_fb 306, t_tls 8, t_f32 60, t_ns 24, t_fetch 10,
-  t_font 27, netsurf 94; 0 fallos). `t_red` excluido siempre.
+  t_font 27, netsurf 96; 0 fallos). `t_red` excluido siempre.
 
 ## Ficheros
 

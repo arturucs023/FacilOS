@@ -590,10 +590,10 @@ for _nom, _fs, _u, *_g in _apps3:
     _ns = False
     _ns1 = False
     _br = len(_g) > 1 and bool(_g[1])
-    if _nom in ("fbrowser", "http"):
-        _tope = 393216
+    if (_nom in ("fbrowser", "http")):
+        _tope = 786432
     if _nom == "https":
-        _tope = 524288
+        _tope = 1048576
     if _nom == "netsurf":
         # 3 MB (kernel admite plano+bss <= 4 MB; guardia en 0x600000).
         # Suma DejaVu (~790K) + NetSurf (hubbub/dom/css) + 128K texto.
@@ -610,7 +610,7 @@ for _nom, _fs, _u, *_g in _apps3:
         _tope = 770048
         _ns1 = True
     if _nom == "t_fetch":
-        _tope = 524288
+        _tope = 1048576
     haz_programa(_nom, False, _fs, 3, _u, al_disco=WANT_DISK,
                  con_ugfx=bool(_g and _g[0]), tope=_tope, con_ns=_ns,
                  con_ns1=_ns1, con_br=_br)

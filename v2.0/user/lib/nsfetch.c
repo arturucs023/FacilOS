@@ -66,7 +66,7 @@ static int https_pide_x(const char *url, const char *metodo,
                         unsigned *psuite, int *pdetalle) {
     u_http_url_t u;
     unsigned int ip;
-    int id = -1, npet = 0, penv = 0, k = -100, cerrando = 0;
+    int id = -1, npet = 0, penv = 0, k = -100, cerrando = 0, trunc = 0;
     unsigned int fin_cierre = 0, t0, fin;
     static unsigned char pet[8192];
     int nb = 0;
@@ -461,9 +461,21 @@ static int https_pide_x(const char *url, const char *metodo,
                 continue;
             }
             if (nb + n > cap) {
-                u_tcp_abortar(id);
+                /* v2.4.3-browser: pagina mayor que el bufer: se
+                   alimenta solo hasta cap y se corta limpio (el
+                   HTML truncado se parsea igual), en vez de abortar
+                   con E_CUERPO ("pagina demasiado grande"). */
+                int take = cap - nb;
+                if (take > 0) {
+                    int rc2 = u_http_res_datos(h, b, take, cuerpo,
+                                               cap, &nb);
+                    (void)rc2;
+                }
+                trunc = 1;
+                k = BR_ERR_OK;
+                (void)u_tcp_cerrar(id);
                 id = -1;
-                return NSFETCH_E_CUERPO;
+                break;
             }
             rc = u_http_res_datos(h, b, n, cuerpo,
                                   cap, &nb);
@@ -502,7 +514,7 @@ static int https_pide_x(const char *url, const char *metodo,
     }
     {
         int e = u_http_res_fin(h);
-        if (e < 0 && h->estado != U_HTTP_ST_OK) {
+        if (e < 0 && !trunc && h->estado != U_HTTP_ST_OK) {
             *pdetalle = h->err;
             return NSFETCH_E_RED;
         }
@@ -571,10 +583,16 @@ int nsfetch_get(const char *url, nsfetch_res_t *r) {
             int rc = u_http_trae(cur, &h, HCUERPO,
                                  U_HTTP_MAX_CPO, 10000u);
             if (rc < 0) {
-                r->detalle = -rc;
-                if (rc == -2 || rc == -1) return NSFETCH_E_URL;
-                if (rc == -3 || rc == -4) return NSFETCH_E_DNS;
-                return NSFETCH_E_RED;
+                /* v2.4.3-browser: cuerpo que llena el bufer (-8) con
+                   cabeceras 2xx ya recibidas: se acepta truncado en
+                   vez de error (paginas >cap se ven parciales). */
+                if (!(rc == -8 && h.codigo >= 200 && h.codigo <= 299 &&
+                      h.cuerpo_n > 0)) {
+                    r->detalle = -rc;
+                    if (rc == -2 || rc == -1) return NSFETCH_E_URL;
+                    if (rc == -3 || rc == -4) return NSFETCH_E_DNS;
+                    return NSFETCH_E_RED;
+                }
             }
             cod = h.codigo;
         } else {
@@ -653,10 +671,16 @@ int nsfetch_get_ck_to(const char *url, nsfetch_res_t *r, unsigned espera) {
                                    HCUERPO, U_HTTP_MAX_CPO,
                                    t_http);
             if (rc < 0) {
-                r->detalle = -rc;
-                if (rc == -2 || rc == -1) return NSFETCH_E_URL;
-                if (rc == -3 || rc == -4) return NSFETCH_E_DNS;
-                return NSFETCH_E_RED;
+                /* v2.4.3-browser: cuerpo que llena el bufer (-8) con
+                   cabeceras 2xx ya recibidas: se acepta truncado en
+                   vez de error (paginas >cap se ven parciales). */
+                if (!(rc == -8 && h.codigo >= 200 && h.codigo <= 299 &&
+                      h.cuerpo_n > 0)) {
+                    r->detalle = -rc;
+                    if (rc == -2 || rc == -1) return NSFETCH_E_URL;
+                    if (rc == -3 || rc == -4) return NSFETCH_E_DNS;
+                    return NSFETCH_E_RED;
+                }
             }
             cod = h.codigo;
         } else {
