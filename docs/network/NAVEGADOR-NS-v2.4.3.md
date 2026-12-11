@@ -73,7 +73,10 @@ Sin JavaScript. Todo lo de red/cifrado es la pila propia de FacilOS
   configuracion de red se reintenta (en maquina real fallaba en
   transitorio y salia `ERR red 902` al entrar en un resultado pese a
   tener red; ahora si DNS/conexion van, se sigue). El error muestra
-  el codigo de detalle (`ERR red 54`).
+  el codigo de detalle (`ERR red 54`). Segunda oleada (`ERR red 8` en
+  maquina real): el parser ya no aborta si llegan bytes tras el fin
+  de la respuesta segun el troceado de la red, y la entropia TLS
+  inyectada sube a 128 B (ECDHE la dejaba en `BR_ERR_NO_RANDOM`).
 - **Tildes dobles («Ãº») en Wikipedia**: el prescan de charset de
   hubbub solo mira 512 bytes y el `<meta charset>` de Wikipedia queda
   detras de un `<html class=...>` larguisimo; caia a Windows-1252.

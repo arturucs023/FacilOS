@@ -2090,13 +2090,9 @@ static int http_ch_avanza(u_http_res_t *r, const unsigned char *d, int *po,
                 r->ch_lin[r->ch_nlin - 1] == '\r') {
                 o++;
                 if (r->ch_nlin == 1) {
-                    /* linea vacia: mensaje completo */
+                    /* linea vacia: mensaje completo (lo que siga en
+                       el trozo se ignora: no es error) */
                     r->ch_nlin = 0;
-                    if (o < n) {
-                        r->estado = U_HTTP_ST_ERR;
-                        r->err = -8;
-                        return -1;
-                    }
                     r->estado = U_HTTP_ST_OK;
                     *po = o;
                     return 1;
@@ -2186,11 +2182,9 @@ int u_http_res_datos(u_http_res_t *r, const unsigned char *d, int n,
     if (capcuerpo > U_HTTP_MAX_CPO) capcuerpo = U_HTTP_MAX_CPO;
     *nbody = (int)r->cuerpo_n;
     if (r->estado == U_HTTP_ST_OK) {
-        if (n > 0) {
-            r->estado = U_HTTP_ST_ERR;
-            r->err = -8;
-            return -1;
-        }
+        /* v2.4.3-browser: bytes tras el fin de la respuesta (pipelining
+           ajeno, cierre con datos) se ignoran, no son error. Antes
+           salian como ERR red 8 segun como troceara la red. */
         return 1;
     }
     if (r->estado == U_HTTP_ST_ERR) return -1;
@@ -2240,20 +2234,10 @@ int u_http_res_datos(u_http_res_t *r, const unsigned char *d, int n,
             return -1;
         }
         if (r->estado == U_HTTP_ST_OK) {
-            if (o < n) {
-                r->estado = U_HTTP_ST_ERR;
-                r->err = -8;
-                return -1;
-            }
-            return 1;
+            return 1;   /* bytes extra tras el fin: ignorar */
         }
         if (r->estado == U_HTTP_ST_CUERPO && r->tiene_cl &&
             r->cuerpo_n >= r->content_length) {
-            if (o < n) {
-                r->estado = U_HTTP_ST_ERR;
-                r->err = -8;
-                return -1;
-            }
             r->estado = U_HTTP_ST_OK;
             return 1;
         }
@@ -2268,11 +2252,9 @@ int u_http_res_datos(u_http_res_t *r, const unsigned char *d, int n,
         if (r->tiene_cl) {
             unsigned int need = r->content_length - r->cuerpo_n;
             unsigned int rest = (unsigned int)(n - o);
-            if (rest > need) {
-                r->estado = U_HTTP_ST_ERR;
-                r->err = -8;
-                return -1;
-            }
+            /* v2.4.3-browser: si el trozo trae de mas (fin del cuerpo
+               a mitad de record), se toman solo los que faltan. */
+            if (rest > need) rest = need;
             if (r->cuerpo_n + rest > (unsigned int)capcuerpo) {
                 r->estado = U_HTTP_ST_ERR;
                 r->err = -8;

@@ -34,11 +34,11 @@ static void semilla(unsigned char *s, int n) {
             }
         }
     }
-    for (k = 0; k < 8 && i < n; k++) {
+    for (k = 0; k < 24 && i < n; k++) {
         t = ahora();
         s[i++] = (unsigned char)(t & 0xFFu);
         s[i++] = (unsigned char)((t >> 11) & 0xFFu);
-        u_dormir(7 + k * 3);
+        u_dormir(6 + (k & 1) * 4);
         if (i + 2 > n) break;
         t = ahora() - t;
         s[i++] = (unsigned char)(t & 0xFFu);
@@ -73,7 +73,9 @@ static int https_pide_x(const char *url, const char *metodo,
     int es_post;
     static br_ssl_client_context sc;
     static br_x509_minimal_context xc;
-    static unsigned char sem[64];
+    /* v2.4.3-browser: 128 B de entropia (64 se quedaba justo con
+       ECDHE: BR_ERR_NO_RANDOM=8 en algun entorno). */
+    static unsigned char sem[128];
     if (!cuerpo || cap <= 0) return NSFETCH_E_URL;
     if (!espera) espera = 30000u;
     es_post = metodo && metodo[0] == 'P' && metodo[1] == 'O' &&
