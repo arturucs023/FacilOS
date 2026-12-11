@@ -85,18 +85,27 @@ static int https_pide_x(const char *url, const char *metodo,
         return NSFETCH_E_URL;
     if (u_http_url(url, &u) || u.esquema != 1) return NSFETCH_E_URL;
     {
-        int i;
+        int i, inten;
         red_if_t rif;
         red_cfg_t cfg;
         for (i = 0; i < 32; i++) ((unsigned char *)&rif)[i] = 0;
-        if (u_red_interfaz(&rif) || !rif.presente) {
+        for (inten = 0; inten < 3; inten++) {
+            if (!u_red_interfaz(&rif) && rif.presente) break;
+            u_dormir(80);
+        }
+        if (!rif.presente) {
             *pdetalle = 901;
             return NSFETCH_E_RED;
         }
-        for (i = 0; i < 16; i++) ((unsigned char *)&cfg)[i] = 0;
-        if (u_red_configurar_leer(&cfg) || !cfg.ip) {
-            *pdetalle = 902;
-            return NSFETCH_E_RED;
+        /* v2.4.3-browser: la lectura de configuracion puede fallar de
+           forma transitoria (en maquina real salia ERR red 902 tras
+           cargar bien el buscador). Se reintenta y, si aun asi no se
+           puede leer, se sigue: DNS y la conexion son la prueba real
+           de que hay red; sin IP de verdad fallaran ellos. */
+        for (inten = 0; inten < 8; inten++) {
+            for (i = 0; i < 16; i++) ((unsigned char *)&cfg)[i] = 0;
+            if (!u_red_configurar_leer(&cfg) && cfg.ip) break;
+            u_dormir(120);
         }
     }
     if (u.es_ip) {

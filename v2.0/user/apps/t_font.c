@@ -156,6 +156,17 @@ int main(void) {
         }
         t_ok(n >= 4, "glifo-acentos-tinta");
     }
+    /* v2.4.3-browser: la "/" es un paralelogramo: arriba solo tinta
+       a la derecha (regresion del relleno espejado en segmentos
+       ascendentes, que la pintaba en bowtie/oven). */
+    {
+        int ww = 0, hh = 0;
+        static unsigned char b[64 * 64];
+        int rc = ttf_glifo('/', 16, b, (int)sizeof(b), &ww, &hh,
+                           0, 0, 0);
+        t_ok(rc == 0 && ww >= 6 && b[ww + 1] == 0 &&
+             b[ww + ww - 2] > 80, "glifo-barra-diag");
+    }
     /* espacio: sin tinta pero con avance */
     {
         int ww = -1, hh = -1;

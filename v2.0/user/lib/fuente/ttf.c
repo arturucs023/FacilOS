@@ -3,7 +3,7 @@
  * Sin UNIX/BSD/Linux/Windows: aritmetica entera, sin FPU, sin libc
  * del anfitrion (u_malloc/u_free de ulib). Lee head/hhea/maxp/hmtx/
  * cmap(4/6/12)/loca/glyf; tesela quadraticas por subdivision y
- * rellena por scanline (paridad) con supermuestreo x2. Sin
+ * rellena por scanline (paridad) con supermuestreo x4. Sin
  * GPOS/GSUB, sin kerning, sin bidireccional (fase 2 si hace falta).
  *
  * La fuente vive en el programa (objcopy --input binary); el nucleo
@@ -320,9 +320,13 @@ int ttf_ancho(const char *s, int n, int px) {
 
 #define TT_MAXPT 2048
 #define TT_MAXSEG 4096
-#define TT_SS 2
+/* v2.4.3-browser: supermuestreo 4x con alfa lineal. A 2x sin hinting
+   el borde se veia o borroso (alfa lineal) o a bloques (umbral); a 4x
+   la cobertura se estima a 1/16 de pixel y el antialias queda fino
+   de verdad, sin halo ni escalones. Scratch: 640K en heap. */
+#define TT_SS 4
 #define TT_POOLD (384 * 1024)
-#define TT_SUBN ((200 * 2) * (200 * 2))
+#define TT_SUBN ((200 * TT_SS) * (200 * TT_SS))
 
 /* Scratch en heap (u_malloc en ttf_abre): en PE los estaticos
    grandes caerian en .data y ocuparian fichero (~300 KB). */
@@ -672,9 +676,15 @@ static void tt_rellena(unsigned char *sub, int w, int h) {
             int hi = y0 < y1 ? y1 : y0;
             if (y + 1 <= lo || y >= hi) continue;
             if (n < 256) {
-                int x0 = TT_sx0[i], x1 = TT_sx1[i];
-                int xx = x0 + ((x1 - x0) * (2 * (y - lo) + 1)) /
-                                  (2 * (hi - lo));
+                /* v2.4.3-browser: interpolar desde el extremo lo.
+                   Antes se usaba siempre x0 (extremo y0): en los
+                   segmentos ascendentes (y0 > y1) el cruce salia
+                   espejado y toda diagonal quedaba en bowtie
+                   ("/" en bandera, "v"/"7"/patas de "A" rotas). */
+                int xa = y0 <= y1 ? TT_sx0[i] : TT_sx1[i];
+                int xb = y0 <= y1 ? TT_sx1[i] : TT_sx0[i];
+                int xx = xa + ((xb - xa) * (2 * (y - lo) + 1)) /
+                              (2 * (hi - lo));
                 xs[n++] = xx;
             }
         }
@@ -690,7 +700,7 @@ static void tt_rellena(unsigned char *sub, int w, int h) {
     }
 }
 
-/* baja x2 (promedia) a alfa 0..255 */
+/* baja xTT_SS (promedia) a alfa 0..255 */
 static void tt_baja(const unsigned char *sub, int w2, int h2,
                     unsigned char *alfa, int w, int h) {
     int x, y;
@@ -698,22 +708,18 @@ static void tt_baja(const unsigned char *sub, int w2, int h2,
         for (x = 0; x < w; x++) {
             unsigned s = 0;
             int yy, xx;
-            for (yy = 0; yy < 2; yy++) {
-                for (xx = 0; xx < 2; xx++) {
-                    int sx = x * 2 + xx, sy = y * 2 + yy;
+            for (yy = 0; yy < TT_SS; yy++) {
+                for (xx = 0; xx < TT_SS; xx++) {
+                    int sx = x * TT_SS + xx, sy = y * TT_SS + yy;
                     if (sx < w2 && sy < h2)
                         s += sub[(unsigned)sy * (unsigned)w2 +
                                  (unsigned)sx];
                 }
             }
             alfa[(unsigned)y * (unsigned)w + (unsigned)x] =
-                /* v2.4.3-browser: umbral duro en vez de alfa lineal.
-                   Sin hinting, la franja 64/128/191 se lee borrosa a
-                   16 px (y peor al escalar la ventana). Con umbral
-                   en s>=2 (<=25% de cobertura: apagado; >=50%: solido)
-                   el borde queda neto, al estilo de la clasica
-                   pantalla de bits: trazo mas grueso, cero halo. */
-                (unsigned char)(s >= 2 ? 255 : 0);
+                (unsigned char)((s * 255u +
+                                 (unsigned)(TT_SS * TT_SS) / 2u) /
+                                (unsigned)(TT_SS * TT_SS));
         }
     }
 }
@@ -818,7 +824,7 @@ static tt_ent_t *tt_cache_glifo(unsigned gi, int px) {
     nc = I16(F + off);
     if (nc == 0) return 0;   /* vacio (espacio): avance sin tinta */
     TT_px_actual = px;
-    TT_ss = 2;
+    TT_ss = TT_SS;
     TT_np = 0;
     TT_nfin = 0;
     TT_nseg = 0;
@@ -854,18 +860,24 @@ static tt_ent_t *tt_cache_glifo(unsigned gi, int px) {
         }
     }
     {
-        int X0 = x0 / 2 - 1, X1 = (x1 + 1) / 2 + 1;
-        int Y0 = yy0 / 2 - 1, Y1 = (yy1 + 1) / 2 + 1;
+        int X0 = (x0 >= 0 ? x0 / TT_SS :
+                  -((-x0 + TT_SS - 1) / TT_SS)) - 1;
+        int X1 = (x1 >= 0 ? (x1 + TT_SS - 1) / TT_SS :
+                  -((-x1) / TT_SS)) + 1;
+        int Y0 = (yy0 >= 0 ? yy0 / TT_SS :
+                  -((-yy0 + TT_SS - 1) / TT_SS)) - 1;
+        int Y1 = (yy1 >= 0 ? (yy1 + TT_SS - 1) / TT_SS :
+                  -((-yy1) / TT_SS)) + 1;
         int W = X1 - X0, H = Y1 - Y0;
         int W2, H2, ox, oy, k;
         unsigned char *alfa;
         if (W < 1) W = 1;
         if (H < 1) H = 1;
         if (W > 200 || H > 200) return 0;
-        W2 = W * 2;
-        H2 = H * 2;
-        ox = X0 * 2;
-        oy = Y0 * 2;
+        W2 = W * TT_SS;
+        H2 = H * TT_SS;
+        ox = X0 * TT_SS;
+        oy = Y0 * TT_SS;
         for (k = 0; k < TT_nseg; k++) {
             TT_sx0[k] -= ox;
             TT_sx1[k] -= ox;

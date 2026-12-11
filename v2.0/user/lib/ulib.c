@@ -1277,10 +1277,14 @@ int u_dns_resuelve3(const char *dom, unsigned int servidor,
     if (!espera_ms) espera_ms = 30000;
     if (espera_ms > 60000) espera_ms = 60000;
     if (!srv) {
-        int j;
-        for (j = 0; j < 16; j++) ((unsigned char *)&cfg)[j] = 0;
-        if (u_red_configurar_leer(&cfg)) return -5;
-        if (!cfg.dns) return -5;
+        int j, inten, okcfg = 0;
+        for (inten = 0; inten < 8 && !okcfg; inten++) {
+            for (j = 0; j < 16; j++) ((unsigned char *)&cfg)[j] = 0;
+            /* v2.4.3-browser: la lectura puede fallar en transitorio */
+            if (!u_red_configurar_leer(&cfg) && cfg.dns) okcfg = 1;
+            else u_dormir(120);
+        }
+        if (!okcfg) return -5;
         srv = cfg.dns;
     }
     for (i = 0; dom[i] && i < 255; i++) actual[i] = dom[i];

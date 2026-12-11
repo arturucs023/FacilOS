@@ -3,7 +3,7 @@
  * Sin UNIX/BSD/Linux/Windows: aritmetica entera, sin FPU, sin libc
  * del anfitrion (u_malloc/u_free de ulib). Lee head/hhea/maxp/hmtx/
  * cmap(4/6/12)/loca/glyf; tesela quadraticas por subdivision y
- * rellena por scanline (paridad) con supermuestreo x2. Sin GPOS/GSUB,
+ * rellena por scanline (paridad) con supermuestreo x4. Sin GPOS/GSUB,
  * sin kerning, sin bidireccional (fase 2 si hace falta).
  *
  * La fuente vive en el programa (objcopy --input binary); el nucleo

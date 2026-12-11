@@ -69,8 +69,11 @@ Sin JavaScript. Todo lo de red/cifrado es la pila propia de FacilOS
   de cabeceras se **saltan** en vez de fallar (las de framing son
   cortas). Ademas el plazo TLS por defecto sube a 30 s (con el bug de
   unidades corregido, 6 s no llegaba en QEMU y 20 s era justo para
-  paginas de ~150K) y hay reintento de
-  conexion TCP. El error muestra el codigo de detalle (`ERR red 54`).
+  paginas de ~150K), hay reintento de conexion TCP y la lectura de
+  configuracion de red se reintenta (en maquina real fallaba en
+  transitorio y salia `ERR red 902` al entrar en un resultado pese a
+  tener red; ahora si DNS/conexion van, se sigue). El error muestra
+  el codigo de detalle (`ERR red 54`).
 - **Tildes dobles («Ãº») en Wikipedia**: el prescan de charset de
   hubbub solo mira 512 bytes y el `<meta charset>` de Wikipedia queda
   detras de un `<html class=...>` larguisimo; caia a Windows-1252.
@@ -86,11 +89,14 @@ Sin JavaScript. Todo lo de red/cifrado es la pila propia de FacilOS
   desplazada 1 px a la derecha, lo que dejaba una sombra en cada letra.
   Ahora `ttf_texto_fuerte` dilata la mascara del glifo (union con su
   vecino izquierdo) en una sola pasada y la letra queda limpia.
-  Ademas, sin hinting la franja antialias lineal (64/128/191) se veia
-  gris y blanda a 16 px (una «sombra» en cada trazo): `tt_baja` aplica
-  un umbral binario (cobertura <=25% apagada, >=50% solida), sin
-  grises: borde neto tipo pantalla de bits. La negrita por dilatacion
-  solo se aplica a >=20 px (a 16 px duplicaba los contornos finos).
+  Ademas, sin hinting el antialias a 2x se veia borroso o a bloques
+  segun la curva: el rasterizador ahora supermuestrea **4x con alfa
+  lineal** (cobertura a 1/16 de pixel), que deja el borde fino y
+  limpio sin halo gris ni escalones. La negrita por dilatacion solo
+  se aplica a >=20 px (a 16 px duplicaba los contornos finos). Y el
+  relleno por scanline espejaba los segmentos ascendentes (toda
+  diagonal salia en bowtie: "/" como bandera, "v"/"7" rotas): la
+  interpolacion ahora parte del extremo inferior (`glifo-barra-diag`).
 - **Paginas «planas» (todo a 16 px)**: el motor ignoraba `font-size` y
   `margin-bottom`, y solo cargaba 2 hojas CSS de 6K. Ahora lee el
   tamano calculado (px/pt/pc/in/cm/mm y relativos de libcss), mide
@@ -112,7 +118,7 @@ Sin JavaScript. Todo lo de red/cifrado es la pila propia de FacilOS
   gigantescas toleradas) con las tildes correctas.
 - FULL (2026-12-11): todo en verde (t1_lib 258, tutf8 26, mem32 16,
   t_cpp 18, t_fb 306, t_tls 8, t_f32 60, t_ns 24, t_fetch 10,
-  t_font 26, netsurf 94; 0 fallos). `t_red` excluido siempre.
+  t_font 27, netsurf 94; 0 fallos). `t_red` excluido siempre.
 
 ## Ficheros
 
