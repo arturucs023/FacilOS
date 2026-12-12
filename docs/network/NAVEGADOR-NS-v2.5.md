@@ -40,15 +40,68 @@ propio + NetSurf/BearSSL ya autorizados.
   el documento. Verificado con `/diezmega` del stub (~10,5 MB,
   aserciones `diez-carga/texto/tam` en la bateria `netsurf -p`, 99
   pruebas). `/enorme` (850 KB) tambien va entero, sin truncar.
-- Siguen acotados el texto/filas de layout (`NV_MAXTEXTO` 192 KB,
-  `NV_MAXFILAS` 3072): en una pagina enorme se ve el principio y el
-  resto se libera sin maquetar (no se come la memoria ni se cae).
+- Siguen acotados el texto/filas de layout (`NV_MAXTEXTO` 256 KB,
+  `NV_MAXFILAS` 4096, subidos en esta fase): en una pagina enorme se
+  ve el principio y el resto se libera sin maquetar (no se come la
+  memoria ni se cae).
 - El POST de formularios sigue por la ruta buffered (tope actual).
+
+## Imagenes reales y paginas de 100 MB (segunda fase v2.5)
+
+Para paginas enormes el cuello ya no es la descarga (streaming sin
+tope) sino el DOM y el heap de usuario (~1,9 MB). Cambios:
+
+- **Poda a cualquier profundidad**: el disparador de poda ya no exige
+  raiz+1..+3; al cerrar cualquier elemento se marca su padre, y entre
+  trozos se maquetan+liberan los hermanos **cerrados** aunque haya un
+  hijo abierto en la pila (antes se esperaba a que no lo hubiera, y
+  en envolturas profundas el DOM crecia sin ton ni son). Asi un
+  documento de 100 MB no crece en memoria por mucho tiempo (salvo la
+  cadena abierta del parser, inevitable). El tiempo de descarga/
+  parseo manda: en QEMU cargado son ~25 s/MB; el plazo es por
+  inactividad, asi que una descarga lenta que progresa no aborta.
+- **Descarga de imagenes dinamica** (`nsfetch_get_ck_dyn`): antes el
+  cuerpo iba al buffer fijo de 512 KB y las fotos reales (>512 KB)
+  quedaban truncadas. Ahora se acumula en un buffer `u_malloc` con
+  preasignacion por Content-Length (sin cadena de realloc) hasta
+  2 MB codificados, con galletas y redirecciones. El llamador lo
+  libera tras decodificar. Hay variante con arena
+  (`nsfetch_get_ck_dyn2`), hoy sin usar (una arena permanente de
+  768 KB dejaba sin aire al heap general; probado y descartado).
+- **JPEG con salida reducida en el decodificador**: factor potencia
+  de dos (promedio por bloques desde el tile de la MCU) hasta
+  <=640 px de ancho y <=400k px de salida, con entrada de hasta
+  4M px. Una foto de 1600x1067 se decodifica a 400x267 ocupando
+  ~320 KB, no 5 MB. Verificado en `t_fb` (`idec-jpg-reduce/tope`).
+- **Topes y presupuesto**: pixeles de entrada 1M (BMP/GIF), PNG 200k
+  (su crudo+dst ocupan el doble; el inflate en streaming es fase
+  futura), ranuras de imagen 16 (antes 8) y presupuesto por pagina
+  45 s (antes 20 s). Lo que no cabe cae a `alt` con gracia.
+- **Heap liberado por la fuente TTF**: `TT_sub` (640 KB fijos) ahora
+  crece exacto bajo demanda al rasterizar (los glifos normales usan
+  ~16-64 KB) y el pool de glifos baja de 384 KB a 128 KB (la cache se
+  recicla igual). Se recuperan ~800 KB permanentes del heap.
+- Sin soporte aun: JPEG progresivo (SOF2), PNG entrelazado, WebP y
+  SVG (muestran `alt`). Verificado en `t_fb` (`idec-png-grande/tope`)
+  y `idec-jpg-reduce/tope`; la ruta `/img-real` del stub sirve para
+  prueba manual en el navegador (en proceso fresco las fotos
+  decodifican y se muestran).
+
+**Limitacion conocida (kernel, fase siguiente)**: en QEMU, tras
+decenas de descargas en rafaga (la bateria, o una pagina con muchas
+imagenes), el driver TCP/RX puede quedar mudo (las siguientes
+conexiones fallan sin llegar al servidor). Es churn del kernel
+(TCBs/RX bajo carga), no del navegador: en proceso fresco funciona.
+Endurecerlo (reciclado de TCBs ante muerte en espera de FIN,
+recuperacion del anillo RX) queda como trabajo de kernel aparte;
+mientras tanto, cerrar y reabrir el navegador recupera la red.
 
 ## Pendiente (orden)
 
 1. JS (fase propia: libm/`strtod`/`struct tm` en nslibc, Duktape
    freestanding, bindings minimos; antes hizo falta DOM, ya esta).
-2. Ventana de layout deslizante si se quieren ver las 10 MB enteras
+2. JPEG progresivo + inflate PNG en streaming (decodificar sin
+   buffer entero: hoy el crudo limita el PNG grande).
+3. Ventana de layout deslizante si se quieren ver las 100 MB enteras
    haciendo scroll (hoy filas/texto acotados al principio).
-3. Stream tambien para ficheros locales grandes (hoy tope NV_MAXTEXTO).
+4. Stream tambien para ficheros locales grandes (hoy tope NV_MAXTEXTO).

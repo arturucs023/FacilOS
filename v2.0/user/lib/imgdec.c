@@ -5,6 +5,9 @@
  * (prof. 1/2/4/8, y 16 con truncado al byte alto); sin entrelazado.
  * JPEG: baseline 8 bits (SOF0), 1 o 3 componentes, muestreos 1x1/2x2/2x1
  * (y generico 1..4), tablas 8/16 bits, reinicios DRI, YCbCr->RGB.
+ * v2.5: la salida JPEG se reduce en el decodificador (factor potencia
+ * de dos, promedio por bloques) a <=640 px de ancho y <=400k px, para
+ * que fotos grandes quepan en el heap de usuario (~1.9MB).
  * Progresivo (SOF2) no soportado.
  *
  * Limites duros en todos los bucles (datos web hostiles).
@@ -416,8 +419,8 @@ int imgdec_png(const unsigned char *d, int n, int maxpx,
             prof = d[pos + 16];
             tipo = d[pos + 17];
             entrel = d[pos + 20];
-            if (ancho <= 0 || alto <= 0 || ancho > 2000 ||
-                alto > 2000)
+            if (ancho <= 0 || alto <= 0 || ancho > 4096 ||
+                alto > 4096)
                 return -1;
             if ((long)ancho * (long)alto > (long)maxpx) return -1;
             if (d[pos + 18] != 0 || d[pos + 19] != 0) return -1;
@@ -883,6 +886,7 @@ int imgdec_jpg(const unsigned char *d, int n, int maxpx,
     int *f1 = 0, *f2 = 0;
     int nmcu_w, nmcu_h, mx, my, nmcu = 0;
     int pred[3] = { 0, 0, 0 };
+    int esc = 1, outw = 0, outh = 0;   /* v2.5: reduccion de salida */
     for (i = 0; i < 4; i++) {
         hdc[i].valido = 0;
         hac[i].valido = 0;
@@ -944,7 +948,7 @@ int imgdec_jpg(const unsigned char *d, int n, int maxpx,
             alto = (d[pos + 3] << 8) | d[pos + 4];
             ancho = (d[pos + 5] << 8) | d[pos + 6];
             ncomp = d[pos + 7];
-            if (!ancho || !alto || ancho > 2000 || alto > 2000)
+            if (!ancho || !alto || ancho > 4096 || alto > 4096)
                 return -1;
             if ((long)ancho * (long)alto > (long)maxpx) return -1;
             if (ncomp != 1 && ncomp != 3) return -1;
@@ -1018,11 +1022,22 @@ int imgdec_jpg(const unsigned char *d, int n, int maxpx,
     }
     if (!ancho || !alto || !ncomp || sos_pos < 0 || !nscan)
         return -1;
+    /* v2.5: salida reducida (factor potencia de dos) para que una
+       foto real quepa en el heap de usuario (~1.9MB): ancho<=640 y
+       <=400k px de salida; la entrada llega a maxpx del llamador. */
+    esc = 1;
+    while (esc < 8 && (ancho + esc - 1) / esc > 640) esc *= 2;
+    while (esc < 8 &&
+           (long)((ancho + esc - 1) / esc) *
+           ((alto + esc - 1) / esc) > 400000L)
+        esc *= 2;
+    outw = (ancho + esc - 1) / esc;
+    outh = (alto + esc - 1) / esc;
     /* solo un barrido: tras los datos debe venir EOI (u otra
        marca que no sea SOS) */
     nmcu_w = (ancho + 8 * maxH - 1) / (8 * maxH);
     nmcu_h = (alto + 8 * maxV - 1) / (8 * maxV);
-    sal = (unsigned char *)IMALLOC((unsigned)(ancho * alto * 3));
+    sal = (unsigned char *)IMALLOC((unsigned)(outw * outh * 3));
     qb = (short *)IMALLOC(16 * 64 * 2);
     px = (unsigned char *)IMALLOC(16 * 64);
     f1 = (int *)IMALLOC(64 * 4);
@@ -1149,9 +1164,12 @@ int imgdec_jpg(const unsigned char *d, int n, int maxpx,
                 }
                 boff += nb;
             }
-            /* vuelca la MCU a la imagen (bases = orden del SOS) */
+            /* vuelca la MCU: primero a un tile RGB y luego promedia
+               por bloques esc x esc a la salida reducida. */
                 {
                     int yy, xx;
+                    unsigned char tpx[16 * 16 * 3];
+                    int tw = 8 * maxH, th = 8 * maxV;
                     for (yy = 0; yy < 8 * maxV; yy++) {
                         for (xx = 0; xx < 8 * maxH; xx++) {
                             int gx = mx * 8 * maxH + xx;
@@ -1166,11 +1184,11 @@ int imgdec_jpg(const unsigned char *d, int n, int maxpx,
                                 int v = px[bl * 64 +
                                            (yy % 8) * 8 +
                                            (xx % 8)];
-                                sal[(gy * ancho + gx) * 3] =
+                                tpx[(yy * tw + xx) * 3] =
                                     (unsigned char)v;
-                                sal[(gy * ancho + gx) * 3 + 1] =
+                                tpx[(yy * tw + xx) * 3 + 1] =
                                     (unsigned char)v;
-                                sal[(gy * ancho + gx) * 3 + 2] =
+                                tpx[(yy * tw + xx) * 3 + 2] =
                                     (unsigned char)v;
                             } else {
                                 int c0 = sc_comp[0], c1 = sc_comp[1],
@@ -1220,12 +1238,55 @@ int imgdec_jpg(const unsigned char *d, int n, int maxpx,
                                     if (g2 > 255) g2 = 255;
                                     if (b2 < 0) b2 = 0;
                                     if (b2 > 255) b2 = 255;
-                                    sal[(gy * ancho + gx) * 3] =
+                                    tpx[(yy * tw + xx) * 3] =
                                         (unsigned char)r2;
-                                    sal[(gy * ancho + gx) * 3 + 1] =
+                                    tpx[(yy * tw + xx) * 3 + 1] =
                                         (unsigned char)g2;
-                                    sal[(gy * ancho + gx) * 3 + 2] =
+                                    tpx[(yy * tw + xx) * 3 + 2] =
                                         (unsigned char)b2;
+                                }
+                            }
+                        }
+                    }
+                    /* promedio esc x esc del tile a la salida */
+                    {
+                        int ox0 = (mx * tw) / esc;
+                        int oy0 = (my * th) / esc;
+                        int ox1 = (mx * tw + tw) / esc;
+                        int oy1 = (my * th + th) / esc;
+                        int ox, oy, dx, dy;
+                        if (ox1 > outw) ox1 = outw;
+                        if (oy1 > outh) oy1 = outh;
+                        for (oy = oy0; oy < oy1; oy++) {
+                            for (ox = ox0; ox < ox1; ox++) {
+                                long sr = 0, sg = 0, sb = 0;
+                                int cnt = 0;
+                                unsigned char *q =
+                                    sal + (oy * outw + ox) * 3;
+                                for (dy = 0; dy < esc; dy++) {
+                                    int sy = oy * esc + dy;
+                                    int tyy = sy - my * th;
+                                    if (sy >= alto || tyy < 0 ||
+                                        tyy >= th)
+                                        continue;
+                                    for (dx = 0; dx < esc; dx++) {
+                                        int sx = ox * esc + dx;
+                                        int txx = sx - mx * tw;
+                                        const unsigned char *pp;
+                                        if (sx >= ancho || txx < 0 ||
+                                            txx >= tw)
+                                            continue;
+                                        pp = tpx + (tyy * tw + txx) * 3;
+                                        sr += pp[0];
+                                        sg += pp[1];
+                                        sb += pp[2];
+                                        cnt++;
+                                    }
+                                }
+                                if (cnt > 0) {
+                                    q[0] = (unsigned char)(sr / cnt);
+                                    q[1] = (unsigned char)(sg / cnt);
+                                    q[2] = (unsigned char)(sb / cnt);
                                 }
                             }
                         }
@@ -1266,8 +1327,8 @@ int imgdec_jpg(const unsigned char *d, int n, int maxpx,
     IFREE(px);
     IFREE(f1);
     IFREE(f2);
-    *w = ancho;
-    *h = alto;
+    *w = outw;
+    *h = outh;
     *rgb = sal;
     return 0;
 mal:

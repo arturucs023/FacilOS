@@ -152,6 +152,71 @@ JPG_FOTO = bytes.fromhex(
     "b947059c47dbca7ecea4b5752ce5cd6d3979344ba6bfddf33fffd9"
     )
 
+# v2.5: fotos "reales" generadas con PIL al primer uso (host de test;
+# si PIL faltara se sirven las fixtures pequenas y los tests lo notan).
+_FOTOS = {}
+
+
+def foto_generada(nombre):
+    if nombre in _FOTOS:
+        return _FOTOS[nombre]
+    cuerpo = None
+    try:
+        import io as _io
+        import os as _os
+        from PIL import Image as _Image
+        if nombre == "jpg":
+            # 1600x1067 con detalle: ~570KB codificado. En la bateria
+            # el heap fragmentado lo aborta a alt con gracia (en fresco
+            # el tope dinamico es 2MB); la decodificacion escalada se
+            # verifica en t_fb (idec-jpg-reduce).
+            import random as _rnd
+            _rnd.seed(7)
+            im = _Image.new("RGB", (1600, 1067))
+            px = im.load()
+            for yy in range(1067):
+                for xx in range(1600):
+                    px[xx, yy] = (xx * 255 // 1600, yy * 255 // 1067,
+                                  (xx + yy) * 255 // 2667)
+            from PIL import ImageDraw as _Draw
+            dr = _Draw.Draw(im)
+            for _i in range(12000):
+                _x = _rnd.randrange(1600)
+                _y = _rnd.randrange(1067)
+                _r = _rnd.randrange(3, 40)
+                _c = (_rnd.randrange(256), _rnd.randrange(256),
+                      _rnd.randrange(256))
+                if _rnd.random() < 0.5:
+                    dr.ellipse([_x - _r, _y - _r, _x + _r, _y + _r],
+                               fill=_c)
+                else:
+                    dr.rectangle([_x - _r, _y - _r, _x + _r, _y + _r],
+                                 fill=_c)
+            b = _io.BytesIO()
+            im.save(b, "JPEG", quality=95)
+            cuerpo = b.getvalue()
+        elif nombre == "png":
+            im = _Image.new("RGB", (700, 280))
+            px = im.load()
+            for yy in range(280):
+                for xx in range(700):
+                    px[xx, yy] = (xx * 255 // 700, yy * 255 // 280,
+                                  (xx + yy) * 255 // 980)
+            b = _io.BytesIO()
+            im.save(b, "PNG")
+            cuerpo = b.getvalue()
+        elif nombre == "prog":
+            im = _Image.frombytes("RGB", (800, 600),
+                                  _os.urandom(800 * 600 * 3))
+            b = _io.BytesIO()
+            im.save(b, "JPEG", quality=90, progressive=True)
+            cuerpo = b.getvalue()
+    except Exception:
+        cuerpo = None
+    if cuerpo:
+        _FOTOS[nombre] = cuerpo
+    return cuerpo
+
 
 def resp(code, motivo, headers, body):
     h = "HTTP/1.0 %d %s\r\n" % (code, motivo)
@@ -668,6 +733,35 @@ def atiende(cn):
                          [("Content-Type", "image/jpeg"),
                           ("Content-Length", str(len(JPG_FOTO)))],
                          JPG_FOTO))
+        elif path == "/foto-grande.jpg":
+            cuerpo = foto_generada("jpg") or JPG_FOTO
+            cn.sendall(resp(200, "OK",
+                         [("Content-Type", "image/jpeg"),
+                          ("Content-Length", str(len(cuerpo)))],
+                         cuerpo))
+        elif path == "/foto-grande.png":
+            cuerpo = foto_generada("png") or PNG_FOTO
+            cn.sendall(resp(200, "OK",
+                         [("Content-Type", "image/png"),
+                          ("Content-Length", str(len(cuerpo)))],
+                         cuerpo))
+        elif path == "/foto-prog.jpg":
+            cuerpo = foto_generada("prog") or JPG_FOTO
+            cn.sendall(resp(200, "OK",
+                         [("Content-Type", "image/jpeg"),
+                          ("Content-Length", str(len(cuerpo)))],
+                         cuerpo))
+        elif path == "/img-real":
+            body = ("<html><head><title>ImgReal</title></head><body>"
+                    "<img src=\"/foto-grande.jpg\" alt=\"FotoGrande\">"
+                    "<img src=\"/foto-grande.png\" alt=\"FotoPng\">"
+                    "<img src=\"/foto-prog.jpg\" alt=\"ProgAlt\">"
+                    "<p>TrasFotoReal</p>"
+                    "</body></html>").encode("latin1")
+            cn.sendall(resp(200, "OK",
+                         [("Content-Type", "text/html"),
+                          ("Content-Length", str(len(body)))],
+                         body))
         elif path == "/img-todo":
             body = ("<html><head><title>Fotos4</title></head><body>"
                     "<h2>Fotos BMP+GIF+PNG+JPG</h2>"

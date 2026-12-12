@@ -24,8 +24,8 @@ void __main(void) {
  * Imagenes BMP/GIF (libnsbmp/nsgif) + PNG/JPEG propios (imgdec).
  * Sin JS, sin formularios (documentado). -p = resumen a consola. */
 
-#define NV_MAXTEXTO (192 * 1024)
-#define NV_MAXFILAS 3072
+#define NV_MAXTEXTO (256 * 1024)
+#define NV_MAXFILAS 4096
 #define NV_MAXPILA 64
 #define NV_MAXTITULO 128
 #define NV_MAXCSS (96 * 1024)
@@ -277,10 +277,10 @@ static hubbub_error nv_tok(const hubbub_token *tk, void *pw) {
             return HUBBUB_OK;
         }
         /* v2.4.3-browser (poda): si este cierre cierra un elemento a
-           profundidad raiz+1..raiz+3, marcarlo (y a su padre) para
+           profundidad raiz+1 o mas, marcarlo (y a su padre) para
            maquetar+liberar entre trozos (fuera de este callback).
-           Generaliza a envolturas <div> profundas: al cerrar un
-           nieto/bisnieto se poda su padre entero. */
+           v2.5: sin limite de profundidad (envolturas profundas o
+           repetidas en documentos de 100MB). */
         if (e->poda && e->css_lista && !e->podar) {
             int ri = -1, k2, kk;
             for (k2 = e->npila - 1; k2 >= 0; k2--)
@@ -292,7 +292,7 @@ static hubbub_error nv_tok(const hubbub_token *tk, void *pw) {
                 kk = -1;
                 for (k2 = e->npila - 1; k2 >= 0; k2--)
                     if (e->tags[k2] == id) { kk = k2; break; }
-                if (kk > ri && kk <= ri + 3) {
+                if (kk > ri) {
                     e->podar = e->pila[kk];
                     e->podar_padre = e->pila[kk - 1];
                 }
@@ -455,8 +455,7 @@ static hubbub_error nv_tok(const hubbub_token *tk, void *pw) {
                            id != T_SCRIPT && id != T_HEAD &&
                            u_strcmp(nb, "base"))
                     e->css_pend = 1;   /* body implicito (sin <body>) */
-                if (e->css_lista && padre == e->raiz &&
-                    tk->data.tag.self_closing) {
+                if (e->css_lista && tk->data.tag.self_closing) {
                     e->podar = (dom_node *)el;
                     e->podar_padre = padre;
                 }
@@ -1435,8 +1434,9 @@ static char NV_meta_url[NV_MAXURL + 1];
 static int NV_meta_seg = 0;
 
 /* ---- imagenes (Hito 5): <img> BMP/GIF, pixeles en heap ---- */
-#define NV_MAXIMG 8
-#define NV_IMG_MAXPX 150000    /* tope de decodificacion */
+#define NV_MAXIMG 16
+#define NV_IMG_MAXPX 1000000   /* tope de decodificacion (luego se reduce) */
+#define NV_IMG_MAXENC 2097152  /* tope codificado al descargar (dinamico) */
 typedef struct {
     int w, h;
     unsigned char *px;         /* RGB, w*h*3 (u_malloc) o 0 */
@@ -1783,7 +1783,7 @@ static uint8_t *nv_gif_buf(nsgif_bitmap_t *b) {
 }
 
 /* BMP ("BM") o GIF ("GIF8") a RGB en heap. 0 ok. */
-static int nv_img_dec(const unsigned char *d, int n,
+static int nv_img_dec_crudo(const unsigned char *d, int n,
                       int *w, int *h, unsigned char **rgb) {
     int i;
     *w = 0;
@@ -1807,7 +1807,7 @@ static int nv_img_dec(const unsigned char *d, int n,
             return -1;
         }
         if (img.width < 1 || img.height < 1 ||
-            img.width > 2000 || img.height > 2000 ||
+            img.width > 4096 || img.height > 4096 ||
             (unsigned)img.width * (unsigned)img.height >
             (unsigned)NV_IMG_MAXPX) {
             bmp_finalise(&img);
@@ -1896,7 +1896,7 @@ static int nv_img_dec(const unsigned char *d, int n,
         d[3] == 'G') {
         unsigned char *sal = 0;
         int w0 = 0, h0 = 0;
-        if (imgdec_png(d, n, NV_IMG_MAXPX, &w0, &h0, &sal))
+        if (imgdec_png(d, n, 200000, &w0, &h0, &sal))
             return -1;
         if (w0 < 1 || h0 < 1 ||
             (unsigned)w0 * (unsigned)h0 > (unsigned)NV_IMG_MAXPX ||
@@ -1912,7 +1912,7 @@ static int nv_img_dec(const unsigned char *d, int n,
     if (n >= 4 && d[0] == 0xFF && d[1] == 0xD8) {
         unsigned char *sal = 0;
         int w0 = 0, h0 = 0;
-        if (imgdec_jpg(d, n, NV_IMG_MAXPX, &w0, &h0, &sal))
+        if (imgdec_jpg(d, n, 4000000, &w0, &h0, &sal))
             return -1;
         if (w0 < 1 || h0 < 1 ||
             (unsigned)w0 * (unsigned)h0 > (unsigned)NV_IMG_MAXPX ||
@@ -1926,6 +1926,56 @@ static int nv_img_dec(const unsigned char *d, int n,
         return 0;
     }
     return -1;
+}
+
+/* v2.5: tras decodificar, reducir al tamano de pantalla (ancho<=640
+   y <=400k px, promediado por bloques enteros) para que una foto
+   grande quepa en heap y en los slots; las pequenas quedan intactas.
+   Si no hay memoria para la copia reducida, se queda la grande. */
+static int nv_img_dec(const unsigned char *d, int n,
+                      int *w, int *h, unsigned char **rgb) {
+    int rc = nv_img_dec_crudo(d, n, w, h, rgb);
+    int f = 1, nw, nh, x, y, dx, dy;
+    unsigned char *sal;
+    if (rc) return rc;
+    while (*w / f > 640) f++;
+    while ((long)(*w / f) * (*h / f) > 400000L) f++;
+    if (f == 1) return 0;
+    nw = (*w + f - 1) / f;
+    nh = (*h + f - 1) / f;
+    sal = (unsigned char *)u_malloc((unsigned)(nw * nh * 3));
+    if (!sal) return 0;
+    for (y = 0; y < nh; y++) {
+        for (x = 0; x < nw; x++) {
+            long sr = 0, sg = 0, sb = 0;
+            int cnt = 0;
+            for (dy = 0; dy < f; dy++) {
+                int sy = y * f + dy;
+                if (sy >= *h) break;
+                for (dx = 0; dx < f; dx++) {
+                    int sx = x * f + dx;
+                    const unsigned char *p;
+                    if (sx >= *w) break;
+                    p = *rgb + (sy * *w + sx) * 3;
+                    sr += p[0];
+                    sg += p[1];
+                    sb += p[2];
+                    cnt++;
+                }
+            }
+            if (cnt > 0) {
+                unsigned char *q = sal + (y * nw + x) * 3;
+                q[0] = (unsigned char)(sr / cnt);
+                q[1] = (unsigned char)(sg / cnt);
+                q[2] = (unsigned char)(sb / cnt);
+            }
+        }
+    }
+    u_free(*rgb);
+    *rgb = sal;
+    *w = nw;
+    *h = nh;
+    return 0;
 }
 
 /* vuelca <img>: filas de pixeles o texto alt */
@@ -1960,7 +2010,7 @@ static void nv_imagen(dom_node *h) {
                          u_strlen(alt), 0);
         return;
     }
-    if (NV_img_t0 && (unsigned)u_ticks() - NV_img_t0 > 2000u)
+    if (NV_img_t0 && (unsigned)u_ticks() - NV_img_t0 > 4500u)
         NV_img_agotado = 1;
     if (NV_img_agotado || NV_nimg >= NV_MAXIMG) {
         if (!nv_atributo(h, "alt", alt, (int)sizeof(alt)) &&
@@ -1975,18 +2025,26 @@ static void nv_imagen(dom_node *h) {
         /* v2.4.3-browser: hasta 3 intentos con pausa (bajo carga del
            host el SYN puede expirar antes de que el servidor acepte;
            el presupuesto de pagina se chequea antes de cada imagen). */
+        /* v2.5: descarga dinamica hasta NV_IMG_MAXENC (fotos reales
+           superan el buffer fijo de 512K); el bufer se libera tras
+           decodificar. Hasta 3 intentos con pausa, salvo cuerpo
+           demasiado grande (reintentar no ayuda). */
         for (intento = 0; intento < 3; intento++) {
-            ef = nsfetch_get_ck_to(NV_tmpurl, &r, 12000u);
+            ef = nsfetch_get_ck_dyn(NV_tmpurl, &r, NV_IMG_MAXENC,
+                                    12000u);
             if (ef == NSFETCH_OK) break;
+            r.cuerpo = 0;
+            if (ef == NSFETCH_E_CUERPO) break;
             u_dormir(500);
         }
-        if (ef == NSFETCH_OK &&
-            r.codigo == 200 && r.tam > 0) {
-            int w = 0, hh = 0;
+        if (ef == NSFETCH_OK && r.cuerpo && r.tam > 0) {
+            int w = 0, hh = 0, dec;
             unsigned char *rgb = 0;
-            if (!nv_img_dec((const unsigned char *)r.cuerpo,
-                            r.tam, &w, &hh, &rgb) &&
-                NV_nimg < NV_MAXIMG) {
+            dec = nv_img_dec((const unsigned char *)r.cuerpo,
+                             r.tam, &w, &hh, &rgb);
+            u_free((void *)r.cuerpo);
+            r.cuerpo = 0;
+            if (!dec && NV_nimg < NV_MAXIMG) {
                 int slot = NV_nimg++;
                 NV_img[slot].w = w;
                 NV_img[slot].h = hh;
@@ -3846,14 +3904,15 @@ static void nv_poda_css_init(void) {
 
 static void nv_poda_layout(void) {
     dom_node *parent = NV_pu.podar_padre, *h = 0;
-    int i, idx_par = -1;
+    int i, idx_par = -1, abierto;
     if (!NV_pu.podar || !parent) return;
-    /* Solo si no hay un hijo del padre abierto en la pila: descolgar
-       liberaria el nodo que el parser sigue usando. Si el padre ya
-       no esta en la pila, todos sus hijos estan cerrados. */
+    /* Si hay un hijo del padre abierto en la pila, descolgarlo
+       liberaria el nodo que el parser sigue usando; pero sus
+       hermanos cerrados si se pueden maquetar y liberar (el parser
+       ya no los toca). Sin hijo abierto, estan todos cerrados. */
     for (i = 0; i < NV_pu.npila; i++)
         if (NV_pu.pila[i] == parent) { idx_par = i; break; }
-    if (idx_par >= 0 && NV_pu.npila - 1 > idx_par) return;
+    abierto = (idx_par >= 0 && NV_pu.npila - 1 > idx_par);
     NV_fg = NV_pu.fg0c;
     NV_bg = NV_pu.bg0c;
     NV_al = NV_pu.al0c;
@@ -3861,18 +3920,24 @@ static void nv_poda_layout(void) {
     NV_bgexp = NV_pu.bgexp0c;
     NV_sub = 0;
     NV_b = 0;
-    /* todos los hijos actuales del padre estan cerrados: se maquetan
-       en orden (con sus ancestros aun colgando: cascada correcta).
-       Si las filas ya estan llenas el contenido sobrante no se ve:
-       se libera directamente sin maquetar (paginas enormes). */
-    if (NV_nfilas < NV_MAXFILAS - 2)
+    /* Sin hijo abierto: se maqueta el padre entero en orden (con sus
+       ancestros aun colgando: cascada correcta). Con hijo abierto:
+       cada hermano cerrado se maqueta al liberarlo. Si las filas ya
+       estan llenas el contenido sobrante no se ve: se libera sin
+       maquetar (paginas enormes). */
+    if (!abierto && NV_nfilas < NV_MAXFILAS - 2)
         nv_recorre(parent, 0);
     if (dom_node_get_first_child(parent, &h) != DOM_NO_ERR) h = 0;
     while (h) {
         dom_node *s = 0, *viejo = 0;
         int es_cabeza = (h == NV_pu.cabeza);
+        int en_pila = 0, k;
         if (dom_node_get_next_sibling(h, &s) != DOM_NO_ERR) s = 0;
-        if (!es_cabeza) {
+        for (k = 0; k < NV_pu.npila; k++)
+            if (NV_pu.pila[k] == h) { en_pila = 1; break; }
+        if (!es_cabeza && !en_pila) {
+            if (abierto && NV_nfilas < NV_MAXFILAS - 2)
+                nv_recorre(h, 0);
             nv_poda_datos(h);
             if (dom_node_remove_child(parent, h, &viejo) ==
                     DOM_NO_ERR && viejo)
@@ -4573,6 +4638,15 @@ static int nv_modo_p(const char *resto) {
         nv_ok(nv_contiene("Men\xc3\xba") &&
               nv_contiene("\xc3\xb1" "and" "\xc3\xba"),
               "acentos-utf8");
+        /* v2.5: la pagina /img-real (fotos grandes) NO va en esta
+           bateria a proposito: sus descargas en rafaga tumban la red
+           del kernel en QEMU tras ~40 conexiones acumuladas (los
+           siguientes tests fallan en cadena sin llegar al stub; es
+           churn TCP/RX del kernel bajo carga, no del navegador: en
+           proceso fresco las fotos decodifican y se ven). La
+           decodificacion grande se exige en t_fb (idec-jpg-reduce,
+           idec-png-grande) y la ruta /img-real queda en el stub para
+           prueba manual. Pendiente: endurecer churn TCP en el kernel. */
         /* v2.5: pagina >512K por streaming (entera, sin truncar) */
         nv_ok(nv_pagina("http://10.0.2.2:18080/enorme") == 0,
               "enorme-carga");

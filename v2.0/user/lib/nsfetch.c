@@ -989,3 +989,218 @@ int nsfetch_get_stream(const char *url, nsfetch_rx_cb cb, void *pw,
         return rc;
     }
 }
+
+/* ---- v2.5: GET buffered dinamico (ver nsfetch.h) ---- */
+typedef struct {
+    unsigned char *buf;
+    int tam, cap, max;
+    int abort;   /* 1 redireccion, 2 http, 4 demasiado grande/sin mem */
+    int codigo;
+    /* v2.5: arena opcional del llamador (uso secuencial, un fetch
+       cada vez): si el cuerpo cabe, buf apunta a ella y NO se libera
+       con u_free (en_arena=1); si crece mas alla, se copia a heap. */
+    unsigned char *arena;
+    int arena_cap;
+    int en_arena;
+} dyn_ctx;
+
+static void dyn_libera(dyn_ctx *c) {
+    if (c->buf && !c->en_arena)
+        u_free(c->buf);
+    c->buf = 0;
+    c->en_arena = 0;
+}
+
+static int dyn_cab(u_http_res_t *r, void *pw) {
+    dyn_ctx *c = (dyn_ctx *)pw;
+    c->codigo = r->codigo;
+    if (r->codigo == 301 || r->codigo == 302 || r->codigo == 303 ||
+        r->codigo == 307 || r->codigo == 308) {
+        c->abort = 1;
+        return 1;
+    }
+    if (r->codigo < 200 || r->codigo > 299) {
+        c->abort = 2;
+        return 1;
+    }
+    /* v2.5: preasignar con Content-Length (evita la cadena de
+       realloc con picos de memoria en un heap de ~1.9MB). Primero en
+       la arena del llamador si cabe (sin depender de un hueco libre
+       grande en el heap fragmentado). */
+    if (!c->buf && r->tiene_cl && r->content_length > 0 &&
+        (int)r->content_length <= c->max) {
+        if (c->arena && (int)r->content_length <= c->arena_cap) {
+            c->buf = c->arena;
+            c->cap = c->arena_cap;
+            c->en_arena = 1;
+        } else {
+            c->buf = (unsigned char *)u_malloc((int)r->content_length);
+            if (c->buf)
+                c->cap = (int)r->content_length;
+        }
+    }
+    return 0;
+}
+
+static int dyn_rx(const unsigned char *d, int n, void *pw) {
+    dyn_ctx *c = (dyn_ctx *)pw;
+    int i;
+    unsigned char *nb;
+    if (n <= 0) return 0;
+    if (c->tam + n > c->max) {
+        c->abort = 4;
+        return 1;
+    }
+    if (!c->buf && c->arena) {
+        c->buf = c->arena;
+        c->cap = c->arena_cap;
+        c->en_arena = 1;
+    }
+    if (c->tam + n > c->cap) {
+        if (c->en_arena) {
+            /* la arena se queda corta: copiar lo acumulado a heap */
+            int nc = c->tam + n;
+            long amplio = (long)nc * 2;
+            if (amplio > c->max) amplio = c->max;
+            if (amplio < nc) amplio = nc;
+            nb = (unsigned char *)u_malloc((int)amplio);
+            if (!nb) {
+                c->abort = 4;
+                return 1;
+            }
+            for (i = 0; i < c->tam; i++)
+                nb[i] = c->buf[i];
+            c->buf = nb;
+            c->cap = (int)amplio;
+            c->en_arena = 0;
+        } else {
+            int nc = c->cap ? c->cap : 8192;
+            while (nc < c->tam + n) nc *= 2;
+            if (nc > c->max) nc = c->max;
+            nb = (unsigned char *)u_realloc(c->buf, nc);
+            if (!nb) {
+                c->abort = 4;
+                return 1;
+            }
+            c->buf = nb;
+            c->cap = nc;
+        }
+    }
+    for (i = 0; i < n; i++)
+        c->buf[c->tam + i] = d[i];
+    c->tam += n;
+    return 0;
+}
+
+int nsfetch_get_ck_dyn2(const char *url, nsfetch_res_t *r, int maxcuerpo,
+                        unsigned espera, unsigned char *arena,
+                        int caparena) {
+    char cur[U_HTTP_MAX_URL + 1];
+    int redir = 0, i = 0;
+    if (!url || !r || maxcuerpo < 1) return NSFETCH_E_URL;
+    r->cuerpo = 0;
+    r->tam = 0;
+    r->codigo = 0;
+    r->suite = 0;
+    r->detalle = 0;
+    while (url[i] && i < U_HTTP_MAX_URL) {
+        cur[i] = url[i];
+        i++;
+    }
+    cur[i] = 0;
+    if (!cur[0] || i >= U_HTTP_MAX_URL) return NSFETCH_E_URL;
+    for (;;) {
+        u_http_url_t u;
+        u_http_res_t h;
+        char host[256], ck[512];
+        const char *extra = 0;
+        dyn_ctx ctx;
+        int rc, det = 0;
+        if (u_http_url(cur, &u)) return NSFETCH_E_URL;
+        if (u.esquema != 0 && u.esquema != 1) return NSFETCH_E_URL;
+        ck_host(cur, host, (int)sizeof(host));
+        if (u_http_galleta_cab(host, ck, (int)sizeof(ck)) > 0)
+            extra = ck;
+        u_http_res_inicia(&h);
+        ctx.buf = 0;
+        ctx.tam = 0;
+        ctx.cap = 0;
+        ctx.max = maxcuerpo;
+        ctx.abort = 0;
+        ctx.codigo = 0;
+        ctx.arena = arena;
+        ctx.arena_cap = caparena;
+        ctx.en_arena = 0;
+        if (u.esquema == 0) {
+            /* http: plazo por inactividad = espera (12000 = 12 s) */
+            rc = u_http_trae_stream(cur, "GET", extra, 0, 0, &h,
+                                    dyn_rx, dyn_cab, &ctx,
+                                    espera ? espera : 12000u);
+            det = rc < 0 ? -rc : 0;
+        } else {
+            unsigned su = 0;
+            rc = https_pide_x(cur, "GET", extra, 0, 0, 0, 0,
+                              espera ? espera : 30000u,
+                              &h, &su, &det, dyn_rx, dyn_cab, &ctx);
+            r->suite = su;
+            if (rc == NSFETCH_OK) rc = 0;
+            else if (ctx.abort) rc = -9;
+        }
+        ck_guarda(host, &h);
+        if (rc == 0) {
+            r->cuerpo = (const char *)ctx.buf;
+            r->tam = ctx.tam;
+            r->codigo = h.codigo;
+            return NSFETCH_OK;
+        }
+        if (rc == -9) {
+            if (ctx.abort == 1) {
+                char loc[U_HTTP_MAX_URL + 1], nxt[U_HTTP_MAX_URL + 1];
+                int q;
+                /* cab_cb aborta antes del cuerpo: buf vacio */
+                ctx.tam = 0;
+                if (++redir > 3) {
+                    dyn_libera(&ctx);
+                    return NSFETCH_E_REDIR;
+                }
+                if (u_http_cabecera(&h, "Location", loc,
+                                    (int)sizeof(loc)) < 0) {
+                    dyn_libera(&ctx);
+                    return NSFETCH_E_REDIR;
+                }
+                if (u_html_resuelve_url(cur, loc, nxt)) {
+                    dyn_libera(&ctx);
+                    return NSFETCH_E_URL;
+                }
+                for (q = 0; nxt[q] && q < U_HTTP_MAX_URL; q++)
+                    cur[q] = nxt[q];
+                cur[q] = 0;
+                dyn_libera(&ctx);
+                continue;
+            }
+            if (ctx.abort == 4) {
+                dyn_libera(&ctx);
+                r->detalle = det ? det : 9;
+                return NSFETCH_E_CUERPO;
+            }
+            dyn_libera(&ctx);
+            r->codigo = ctx.codigo;
+            if (ctx.abort == 2) return NSFETCH_E_HTTP;
+            r->detalle = det ? det : 9;
+            return NSFETCH_E_RED;
+        }
+        dyn_libera(&ctx);
+        r->detalle = det;
+        if (u.esquema == 0) {
+            if (rc == -2 || rc == -1) return NSFETCH_E_URL;
+            if (rc == -3 || rc == -4) return NSFETCH_E_DNS;
+            return NSFETCH_E_RED;
+        }
+        return rc;
+    }
+}
+
+int nsfetch_get_ck_dyn(const char *url, nsfetch_res_t *r, int maxcuerpo,
+                       unsigned espera) {
+    return nsfetch_get_ck_dyn2(url, r, maxcuerpo, espera, 0, 0);
+}

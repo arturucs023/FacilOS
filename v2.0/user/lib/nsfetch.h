@@ -62,4 +62,24 @@ int nsfetch_get_stream(const char *url, nsfetch_rx_cb cb, void *pw,
                        int *pcodigo, int *pdetalle,
                        char *final, int capfinal);
 
+/* v2.5: GET buffered en bufer dinamico (imagenes reales >512K):
+   sigue redirecciones y galletas como nsfetch_get_ck pero acumula el
+   cuerpo en un bufer u_malloc'd de hasta maxcuerpo bytes (crece por
+   duplicado). En NSFETCH_OK, r->cuerpo apunta a ese bufer y el
+   llamador lo libera con u_free; en error se libera aqui y
+   r->cuerpo=0. E_CUERPO si el cuerpo supera maxcuerpo. un solo uso
+   en cada llamada (sin anidamiento entre si). */
+int nsfetch_get_ck_dyn(const char *url, nsfetch_res_t *r, int maxcuerpo,
+                       unsigned espera);
+/* v2.5: como nsfetch_get_ck_dyn pero con arena opcional del llamador
+   para el bufer codificado (reserva hecha al arrancar, cuando el heap
+   esta vacio: no depende de un hueco grande tras horas de sesion).
+   Uso secuencial: un fetch cada vez y se consume antes del siguiente.
+   En OK, r->cuerpo esta en la arena (NO liberar con u_free; la arena
+   se reutiliza en el siguiente fetch) o en heap (liberar con u_free);
+   se distingue comparando el puntero con la arena pasada. */
+int nsfetch_get_ck_dyn2(const char *url, nsfetch_res_t *r, int maxcuerpo,
+                        unsigned espera, unsigned char *arena,
+                        int caparena);
+
 #endif

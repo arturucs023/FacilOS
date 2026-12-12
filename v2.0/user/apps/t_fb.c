@@ -1,5 +1,6 @@
 #include "ulib.h"
 #include "imgdec.h"
+#include "t_fb_fotos.h"
 
 void __main(void) {
 }
@@ -1899,6 +1900,26 @@ static void prueba_imgdec(void) {
         ok(imgdec_jpg(pr, 4, 150000, &w, &h, &rgb) != 0,
            "idec-jpg-marca");
     }
+    /* v2.5: foto JPEG real (800x600): el decodificador reduce x2 a
+       400x300 (cabe en el heap); con tope de entrada viejo (150k px)
+       se rechaza. PNG real 700x280: decodifica entero con tope 200k
+       y se rechaza con 150k. */
+    ok(imgdec_jpg(VJPG_GRANDE, (int)sizeof(VJPG_GRANDE), 4000000,
+       &w, &h, &rgb) == 0 && w == 400 && h == 300, "idec-jpg-reduce");
+    if (rgb) {
+        u_free(rgb);
+        rgb = 0;
+    }
+    ok(imgdec_jpg(VJPG_GRANDE, (int)sizeof(VJPG_GRANDE), 150000,
+       &w, &h, &rgb) != 0, "idec-jpg-tope");
+    ok(imgdec_png(VPNG_GRANDE, (int)sizeof(VPNG_GRANDE), 200000,
+       &w, &h, &rgb) == 0 && w == 700 && h == 280, "idec-png-grande");
+    if (rgb) {
+        u_free(rgb);
+        rgb = 0;
+    }
+    ok(imgdec_png(VPNG_GRANDE, (int)sizeof(VPNG_GRANDE), 150000,
+       &w, &h, &rgb) != 0, "idec-png-tope");
 }
 
 int main(void) {

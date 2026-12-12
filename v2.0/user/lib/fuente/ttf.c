@@ -325,7 +325,7 @@ int ttf_ancho(const char *s, int n, int px) {
    la cobertura se estima a 1/16 de pixel y el antialias queda fino
    de verdad, sin halo ni escalones. Scratch: 640K en heap. */
 #define TT_SS 4
-#define TT_POOLD (384 * 1024)
+#define TT_POOLD (128 * 1024)
 #define TT_SUBN ((200 * TT_SS) * (200 * TT_SS))
 
 /* Scratch en heap (u_malloc en ttf_abre): en PE los estaticos
@@ -353,6 +353,8 @@ static tt_ent_t *TT_cache;
 static unsigned char *TT_pool;
 static int TT_pool_usado;
 static unsigned char *TT_sub;
+static unsigned TT_sub_cap;   /* v2.5: TT_sub crece bajo demanda
+                                 (antes: 640KB fijos siempre) */
 /* puntos auxiliares de tt_simple / tt_emitir */
 static long *TT_qx, *TT_qy;
 static unsigned char *TT_qf;
@@ -362,7 +364,7 @@ static char *TT_eo;
 /* Reserva unica del scratch; 0 ok, -1 sin memoria. */
 static int tt_scratch(void) {
     int i;
-    if (TT_sub) return 0;
+    if (TT_fx) return 0;
     TT_fx = (long *)u_malloc(TT_MAXPT * (int)sizeof(long));
     TT_fy = (long *)u_malloc(TT_MAXPT * (int)sizeof(long));
     TT_fon = (char *)u_malloc(TT_MAXPT);
@@ -373,7 +375,6 @@ static int tt_scratch(void) {
     TT_sy1 = (int *)u_malloc(TT_MAXSEG * 4);
     TT_cache = (tt_ent_t *)u_malloc(TT_NCACHE *
                                     (int)sizeof(tt_ent_t));
-    TT_sub = (unsigned char *)u_malloc(TT_SUBN);
     TT_qx = (long *)u_malloc(TT_MAXPT * (int)sizeof(long));
     TT_qy = (long *)u_malloc(TT_MAXPT * (int)sizeof(long));
     TT_qf = (unsigned char *)u_malloc(TT_MAXPT);
@@ -382,7 +383,7 @@ static int tt_scratch(void) {
     TT_eo = (char *)u_malloc(TT_MAXPT);
     if (!TT_fx || !TT_fy || !TT_fon || !TT_ffin ||
         !TT_sx0 || !TT_sy0 || !TT_sx1 || !TT_sy1 ||
-        !TT_cache || !TT_sub ||
+        !TT_cache ||
         !TT_qx || !TT_qy || !TT_qf ||
         !TT_ex || !TT_ey || !TT_eo) {
         u_free(TT_fx); u_free(TT_fy);
@@ -396,7 +397,7 @@ static int tt_scratch(void) {
         TT_fon = 0; TT_ffin = 0;
         TT_sx0 = 0; TT_sy0 = 0;
         TT_sx1 = 0; TT_sy1 = 0;
-        TT_cache = 0; TT_sub = 0;
+        TT_cache = 0; TT_sub = 0; TT_sub_cap = 0;
         TT_qx = 0; TT_qy = 0; TT_qf = 0;
         TT_ex = 0; TT_ey = 0; TT_eo = 0;
         return -1;
@@ -816,7 +817,7 @@ static tt_ent_t *tt_cache_glifo(unsigned gi, int px) {
     int off, len, nc, i;
     int x0, x1, yy0, yy1, w, h;
     int need;
-    if (!TT_cache || !TT_sub || !TT_sx0 || !TT_fx || !TT_qx ||
+    if (!TT_cache || !TT_sx0 || !TT_fx || !TT_qx ||
         !TT_ex)
         return 0;
     if (e->vale && e->gi == gi && e->px == px) return e;
@@ -887,6 +888,13 @@ static tt_ent_t *tt_cache_glifo(unsigned gi, int px) {
         {
             unsigned total = (unsigned)W2 * (unsigned)H2;
             if (total > TT_SUBN) return 0;
+            if (total > TT_sub_cap) {
+                unsigned char *nb =
+                    (unsigned char *)u_realloc(TT_sub, (int)total);
+                if (!nb) return 0;
+                TT_sub = nb;
+                TT_sub_cap = total;
+            }
             for (k = 0; (unsigned)k < total; k++) TT_sub[k] = 0;
         }
         tt_rellena(TT_sub, W2, H2);
