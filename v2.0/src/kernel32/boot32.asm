@@ -1,6 +1,7 @@
 ; FacilOS32 - Bootloader modo protegido (v1.5)
-; Carga el nucleo (64 sectores desde LBA1) a 0x10000, lo copia a 0x100000,
-; entra en Protected Mode 32-bit y salta. Solo BIOS real, sin SO.
+; Carga el nucleo (2048 sectores logicos desde LBA1, <=1MB) directo a
+; 0x100000 por EDD en modo irreal, entra en Protected Mode 32-bit y
+; salta. Solo BIOS real, sin SO.
 [BITS 16]
 [ORG 0x7C00]
 
@@ -120,41 +121,29 @@ inicio:
     ; Se leen por EDD (INT 13h AH=42h) aqui, en MODO REAL: desde
     ; 32 bits el int 0x13 del BIOS peta (#UD), y el nucleo no lo
     ; necesita porque se lo copiamos ya en RAM.
-    ;   0x32000 = catalogo + programas, copia baja [cat, 993)
+    ;   0x32000 = catalogo + programas, copia baja [cat, 2785)
     ;   (v2.5-disco: antes 0x30000; el nucleo por encima de 128 KB
-    ;   lo pisaba al crecer KERN_SECS)
-    ;   0x1000000 = cola alta [993, fin) (carga directa, sin copyalta)
-    ;   0x10000 = nucleo (se copiara a 0x100000)
+    ;   lo pisaba al crecer KERN_SECS; hoy el nucleo va directo a
+    ;   0x100000 y la baja sigue en 0x32000)
+    ;   0x1000000 = cola alta [2785, fin) (carga directa, sin copyalta)
+    ;   0x100000 = nucleo (carga directa por EDD, sin copia intermedia:
+    ;   con 1MB origen 0x10000 y destino 0x100000 se solaparian)
     ; Sin interrupciones: los IRQ del BIOS pisan la copia (probado).
     cli
     call edd_ok
     cmp ax, 0
     jne sin_edd
-    mov ax, 0x1000
-    mov [p_seg], ax
-    xor ax, ax
-    mov [p_off], ax
-    inc ax
-    mov [p_lba], ax
-    mov ax, 264                     ; nucleo hasta 264 sectores logicos
-                                        ; (v2.4-USB: era 240; v2.5-disco: 256->264;
-                                        ; debe coincidir con KERN_SECS de
-                                        ; build32.py; el assert kb<=264*512 lo
-                                        ; garantiza; si crece, subir ambos.
-                                        ; OJO: 0x10000+264*512 = 0x31000, por
-                                        ; eso la copia baja empieza en 0x32000)
-    mov [p_cnt], ax
-    call leer
+    call carga_kernel            ; nucleo 1..2048 directo a 0x100000
     mov ax, 0x3200
     mov [p_seg], ax
     mov ax, [cat_lba]
     mov [p_lba], ax
     mov ax, [pay_secs]
-    ; F7-C: la copia baja se topa en el LBA 993 (=0x90000 lineal):
+    ; F7-C: la copia baja se topa en CORTE_LBA=2785 (0x90000 lineal):
     ; la pila de arranque (64 KB en [0x90000,0xA0000)) y la EBDA/hueco
-    ; VGA no retienen. La cola [993, fin) la pone copyalta en alto
-    ; (0x1000000); aqui solo [cat, 993).
-    mov bx, 993
+    ; VGA no retienen. La cola [2785, fin) la pone carga_alta en alto
+    ; (0x1000000); aqui solo [cat, 2785).
+    mov bx, 2785
     sub bx, [cat_lba]
     cmp ax, bx
     jbe .cnt_ok
@@ -168,7 +157,7 @@ inicio:
 .cnt2_ok:
     mov [p_cnt], ax
     call leer
-    ; F8: la cola [993, fin) va directa a 0x1000000 por EDD (la vieja
+    ; F8: la cola [2785, fin) va directa a 0x1000000 por EDD (la vieja
     ; copyalta por CHS ya no existe: la ISO no es disquete emulado).
     call carga_alta
 .sin_cola:
@@ -201,10 +190,6 @@ pm_entry:
     mov gs, ax
     mov ss, ax
     mov esp, 0x90000
-    mov esi, 0x10000
-    mov edi, 0x100000
-    mov ecx, 33792           ; 264 sectores (KERN_SECS; subir a la par)
-    rep movsd
     jmp 0x08:0x100000
 [BITS 16]
 unidad db 0
@@ -216,10 +201,19 @@ gdt:
     dd 0x0000FFFF, 0x00CF9A00
     dd 0x0000FFFF, 0x00CF9300
 gdt_fin:
+; carga_kernel: lee los logicos 1..2048 (nucleo, <=1MB) directos a
+; 0x100000 por EDD en modo irreal (leer_alta, sector 2). Sin copia
+; intermedia: con 1MB el origen 0x10000 y el destino 0x100000 se
+; solaparian y el rep movsd de pm_entry corromperia la cola.
+carga_kernel:
+    mov word [cs:p_lba], 1
+    mov word [cs:p_cnt], 2048
+    mov dword [cs:alta_lin], 0x100000
+    jmp leer_alta
 ; F7-C: cola alta del catalogo (tras la pila de arranque 0x90000).
-; CORTE_LBA = primer LBA copiado alto (993; con copia baja en 0x32000
-; caben (0x90000 - 0x32000) / 512 = 736 sectores: 993 - cat_lba no
-; debe pasar de ahi; hoy cat=265 -> 728, cabe).
+; CORTE_LBA = primer LBA copiado alto (2785; con copia baja en 0x32000
+; caben (0x90000 - 0x32000) / 512 = 736 sectores: 2785 - cat_lba no
+; debe pasar de ahi; hoy cat=2049 -> 736 exactos).
 ; Parametros de "leer" y LBAs parcheados por el constructor (bytes
 ; 496-501 del sector, justo antes de la firma 0x55AA).
 times 496-($-$$) db 0
@@ -313,15 +307,15 @@ edd_ok:
     xor ax, ax
     ret
 
-; carga_alta: si fin>993, copia [993, fin) a 0x1000000 por EDD.
+; carga_alta: si fin>2785, copia [2785, fin) a 0x1000000 por EDD.
 carga_alta:
     mov ax, [cs:cat_lba]
     add ax, [cs:pay_secs]          ; ax = fin (ultimo LBA + 1)
-    cmp ax, 993
+    cmp ax, 2785
     jbe .no
-    sub ax, 993
+    sub ax, 2785
     mov [cs:p_cnt], ax
-    mov word [cs:p_lba], 993
+    mov word [cs:p_lba], 2785
     mov dword [cs:alta_lin], 0x1000000
     call leer_alta
 .no:

@@ -72,7 +72,7 @@ run([str(pathlib.Path(GCC).parent / "objcopy.exe"), "-O", "binary",
      str(BLD / "kernel32.pe"), str(BLD / "kernel32.bin")])
 kb = (BLD / "kernel32.bin").stat().st_size
 print(f"kernel32.bin: {kb} bytes")
-assert kb <= 135168, "nucleo32 > 264 sectores"
+assert kb <= 1048576, "nucleo32 > 1MB (2048 sectores del cargador)"
 
 floppy = bytearray(1474560)
 floppy[0:512] = (BLD / "boot32.bin").read_bytes()
@@ -144,16 +144,20 @@ wsec(20, rd)
 # logicos [0..fin): 0 = arranque (sector 1), 1..224 = nucleo,
 # 225 = catalogo F32C (4 sect), 229.. = datos (ver cdcat_build).
 # El tamano final lo dicta el contenido (10/50/100 MB posibles).
-KERN_SECS = 264          # sectores logicos de nucleo (v2.4-USB: era 240;
-                             # v2.5-disco: 256->264 por sc_65/fs_admin)
-img = bytearray(225 * 512)
-CAT_LBA = KERN_SECS + 1  # = 225 (0 = arranque, 1.. = nucleo)
-# v1.9: el catalogo ocupa 4 sectores (2048 B) para que quepan 32 programas
+KERN_SECS = 2048         # sectores logicos de nucleo (1 MB; v2.4.3: era
+                             # 264=132K, tope insuficiente para crecer)
+CAT_LBA = KERN_SECS + 1  # = 2049 (0 = arranque, 1.. = nucleo)
+# El catalogo ocupa 4 sectores (2048 B) para que quepan 32 programas
 # (12 B de cabecera + 32 entradas de 32 B); con 512 B solo cabian 15.
 CAT_SECS = 4
 DATOS_LBA = CAT_LBA + CAT_SECS
-# El cargador lee LBAs 1..KERN_SECS (el nucleo) y despues la copia
-# baja [cat, 993) a 0x30000 y la alta [993, fin) a 0x1000000 (EDD).
+# Corte de la copia baja en RAM (0x32000..0x90000 = 736 sectores);
+# de ahi en adelante va la cola alta a 0x1000000 (ver boot32.asm).
+CORTE_LBA = CAT_LBA + 736
+img = bytearray(DATOS_LBA * 512)
+# El cargador lee LBAs 1..KERN_SECS (el nucleo, directo a 0x100000) y
+# despues la copia baja [cat, CORTE) a 0x32000 y la alta [CORTE, fin)
+# a 0x1000000 (EDD).
 img[512:512 + kb] = (BLD / "kernel32.bin").read_bytes()
 assert kb <= KERN_SECS * 512, "nucleo > sectores del cargador"
 # NOTA F8: copyalta.asm se conserva como historia (ISOs f7x); el nuevo
@@ -618,9 +622,9 @@ for _nom, _fs, _u, *_g in _apps3:
 # ---- escribir la ISO con el catalogo (todo dentro del CD) ----
 _todos = _programas + [a[0] for a in _apps3]
 _fin_img = cdcat_build(_todos)
-# F8: cola alta [993, fin) en 0x1000000 (8 MB: pag.c mapea
+# F8: cola alta [CORTE, fin) en 0x1000000 (8 MB: pag.c mapea
 # 0x1000000-0x1800000). El tamano lo dicta el contenido.
-_cola = (_fin_img - 993) * 512
+_cola = (_fin_img - CORTE_LBA) * 512
 assert _cola <= 0x800000 - 8192, "cola del catalogo > 8M-8K"
 pay = _fin_img - CAT_LBA
 assert pay <= 0xFFFF, "payload >32M: pasar params a u32 (ver F8)"
