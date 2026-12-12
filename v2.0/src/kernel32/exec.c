@@ -129,13 +129,14 @@ static int abre_origen(const char *base, origen_t *o) {
 }
 
 static int lee_origen(origen_t *o, uint32_t off, void *buf, uint32_t n) {
+    /* v2.5: propagar lecturas cortas tal cual (antes se devolvia n
+       siempre que r>=0: si cd_sector fallaba pasada la cola, el
+       cargador copiaba el trozo anterior en silencio). */
     if (o->es_cd) {
         extern int cdcat_leer(int i, uint32_t off, void *buf, uint32_t n);
-        int r = cdcat_leer(o->idx, off, buf, n);
-        return r < 0 ? r : (int)n;
+        return cdcat_leer(o->idx, off, buf, n);
     }
-    int r = vfs_actual->leer_parcial(o->idx, off, buf, n);
-    return r <= 0 ? r : (int)n;
+    return vfs_actual->leer_parcial(o->idx, off, buf, n);
 }
 
 static uint32_t origen_tam(origen_t *o) {

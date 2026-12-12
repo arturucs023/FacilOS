@@ -369,6 +369,15 @@ run([GCC] + PROGFLAGS + ["-I", str(LIB / "nslibc"), "-I", str(LIB),
      "-I", str(APPS)] +
      ["-DWITHOUT_ICONV_FILTER", "-DNDEBUG", "-w",
       "-c", str(LIB / "imgdec.c"), "-o", IMGDEC])
+# duktape (v2.5 JS): amalgama en thirdparty (MIT), config freestanding
+# en su duk_custom.h (fixups). Se enlaza solo en netsurf.
+DUKDIR = (BASE / "thirdparty" / "netsurf" / "netsurf-3.11" / "content" /
+          "handlers" / "javascript" / "duktape")
+DUCKTAPE = str(BLD / "duktape.o")
+run([GCC] + PROGFLAGS + ["-I", str(LIB / "nslibc"), "-I", str(LIB),
+     "-I", str(APPS), "-I", str(DUKDIR),
+     "-DNDEBUG", "-w",
+     "-c", str(DUKDIR / "duktape.c"), "-o", DUCKTAPE])
 run([GCC] + PROGFLAGS + ["-I", str(LIB / "nslibc"), "-I", str(LIB),
      "-I", str(APPS)] +
     ["-DNDEBUG", "-w",
@@ -397,7 +406,7 @@ _datos_img = IMG_DIR / "FacilOS-v1.8-32-datos.img"
 
 def haz_programa(nom, primero, fuentes=None, ver=2, con_ulib=False,
                  al_disco=True, con_ugfx=False, tope=196607,
-                 con_ns=False, con_br=False, con_ns1=False):
+                 con_ns=False, con_br=False, con_ns1=False, con_duk=False):
     if nom == "editor32":
         run([NASM, "-f", "win32", str(APPS / "editor32.asm"),
              "-o", str(BLD / "editor32.o")])
@@ -420,6 +429,8 @@ def haz_programa(nom, primero, fuentes=None, ver=2, con_ulib=False,
             CF = CF + NSDEF + NSINCS + NS1INCS
         if con_br:
             CF = CF + BRDEF + BRINCS
+        if con_duk:
+            CF = CF + ["-I", str(DUKDIR)]
         for fs_ in (fuentes or [nom + ".c"]):
             obj = str(BLD / (pathlib.Path(fs_).stem + ".o"))
             run([CC] + CF + ["-I", str(LIB), "-I", str(APPS), "-c",
@@ -439,6 +450,8 @@ def haz_programa(nom, primero, fuentes=None, ver=2, con_ulib=False,
             objs += NSOBJS + NS1OBJS
         if nom in ("netsurf", "t_fb"):
             objs.append(IMGDEC)
+        if con_duk:
+            objs.append(DUCKTAPE)
         # v2.8: ttf + fuente DejaVu Sans (objcopy binario) solo donde
         # se dibuja texto proporcional (navegador y su test).
         if nom in ("netsurf", "t_font"):
@@ -601,9 +614,9 @@ for _nom, _fs, _u, *_g in _apps3:
     if _nom == "https":
         _tope = 1048576
     if _nom == "netsurf":
-        # 3 MB (kernel admite plano+bss <= 4 MB; guardia en 0x600000).
-        # Suma DejaVu (~790K) + NetSurf (hubbub/dom/css) + 128K texto.
-        _tope = 3145728
+        # 4 MB (kernel admite plano+bss <= 4 MB; guardia en 0x600000).
+        # Suma DejaVu (~790K) + NetSurf (hubbub/dom/css) + Duktape (JS).
+        _tope = 4194304
         _ns1 = True
         _br = True
     if _nom == "t_font":
@@ -621,15 +634,15 @@ for _nom, _fs, _u, *_g in _apps3:
         _tope = 1048576
     haz_programa(_nom, False, _fs, 3, _u, al_disco=WANT_DISK,
                  con_ugfx=bool(_g and _g[0]), tope=_tope, con_ns=_ns,
-                 con_ns1=_ns1, con_br=_br)
+                 con_ns1=_ns1, con_br=_br, con_duk=(_nom == "netsurf"))
 
 # ---- escribir la ISO con el catalogo (todo dentro del CD) ----
 _todos = _programas + [a[0] for a in _apps3]
 _fin_img = cdcat_build(_todos)
-# F8: cola alta [CORTE, fin) en 0x1000000 (8 MB: pag.c mapea
-# 0x1000000-0x1800000). El tamano lo dicta el contenido.
+# F8: cola alta [CORTE, fin) en 0x1000000 (10 MB: pag.c mapea
+# 0x1000000-0x1A00000). El tamano lo dicta el contenido.
 _cola = (_fin_img - CORTE_LBA) * 512
-assert _cola <= 0x800000 - 8192, "cola del catalogo > 8M-8K"
+assert _cola <= 0xA00000 - 8192, "cola del catalogo > 10M-8K"
 pay = _fin_img - CAT_LBA
 assert pay <= 0xFFFF, "payload >32M: pasar params a u32 (ver F8)"
 # El arranque copia desde CAT_LBA hasta el final de los datos: eso son

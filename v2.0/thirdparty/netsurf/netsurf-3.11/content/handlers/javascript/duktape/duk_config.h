@@ -137,7 +137,8 @@
 #define DUK_F_DURANGO
 #endif
 
-/* Windows, both 32-bit and 64-bit */
+/* Windows, both 32-bit and 64-bit (F32: desactivado, ver abajo) */
+#if 0 /* F32 freestanding: nunca la rama Win32 (sin windows.h ni APIs) */
 #if defined(_WIN32) || defined(WIN32) || defined(_WIN64) || defined(WIN64) || \
     defined(__WIN32__) || defined(__TOS_WIN__) || defined(__WINDOWS__)
 #define DUK_F_WINDOWS
@@ -147,8 +148,9 @@
 #define DUK_F_WIN32
 #endif
 #endif
+#endif /* F32: cierre del #if 0 */
 
-/* Flash player (e.g. Crossbridge) */
+ /* Flash player (e.g. Crossbridge) */
 #if defined(__FLASHPLAYER__)
 #define DUK_F_FLASHPLAYER
 #endif

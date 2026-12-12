@@ -22,7 +22,7 @@
   *
  * Cada proceso tiene su propio directorio y sus propias paginas de
  * usuario; el nucleo (0-0x1FFFFF, 0x1A00000-0x1BFFFFF, 0x800000-0xDFFFFF,
- * 0xE00000-0xF00000, 0x1000000-0x1800000 y el LFB) se comparte como
+ * 0xE00000-0xF00000, 0x1000000-0x19FFFFFF y el LFB) se comparte como
  * supervisor, asi que un proceso de usuario no puede escribirlo
  * (bits de privilegio 0 y CR0.WP mas adelante).
  */

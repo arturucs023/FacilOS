@@ -11,8 +11,10 @@
                                (0x90000-0x32000)/512 = 736 sectores;
                                cat_lba=2049 (nucleo de 1MB) + 736) */
 #define CD_ALTO_BASE 0x1000000u
-#define CD_ALTO_MAX 0x800000u /* F8: cola maxima 8 MB (ISO sin tope
-                               1,44 MB; el tamano lo dicta el contenido) */
+#define CD_ALTO_MAX 0xA00000u /* v2.5: cola maxima 10 MB (pag.c mapea
+                               0x1000000-0x1A00000; build32 asserta
+                               cola <= 10M-8K). Con 8 MB, los programas
+                               tras el corte se leian truncados. */
 
 static uint32_t base_lba(void) {
     return *BI_CAT ? (uint32_t)*BI_CAT : 1;

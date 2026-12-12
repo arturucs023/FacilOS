@@ -74,6 +74,7 @@ static int tx_prox = 0;             /* round-robin TSD0..TSD3 */
 
 static uint32_t c_rx_ok = 0, c_tx_ok = 0, c_rx_err = 0, c_tx_err = 0;
 static int tx_ocupado = 0;   /* F1: una trama en vuelo como maximo */
+static int tx_to_n = 0;      /* v2.5: timeouts TOK consecutivos */
 
 static uint16_t inw_b(int off) { return inw((uint16_t)(iob + off)); }
 static void outw_b(int off, uint16_t v) {
@@ -137,14 +138,21 @@ static void rx_repara(void) {
         tx_ocupado = 0;
         return;
     }
+    /* v2.5: el reset no se confirmo: reprogramar igual que el camino
+       bueno (RBSTART/RCR/IMR + RE|TE). Antes solo se reactivaba RE,
+       y si el chip si habia reseteado, RBSTART quedaba a 0 y el RX
+       moria para siempre (ARP/Tx muertos tras una rafaga lenta). */
     cr = inb((uint16_t)(iob + R_CR));
     outb_b(R_CR, (uint8_t)(cr & (uint8_t)~CR_RE));
     rx_pos = 0;
     for (i = 0; i < RX_ANILLO; i++) rx_anillo[i] = 0;
     outw_b(R_CAPR, 0);
+    outl_b(R_RBSTART, (uint32_t)rx_anillo);
+    outw_b(R_RCR, RCR_VAL);
+    outw_b(R_IMR, (uint16_t)(INT_ROK | INT_RER | INT_TOK | INT_TER));
     isr_limpia();
-    cr = inb((uint16_t)(iob + R_CR));
-    outb_b(R_CR, (uint8_t)(cr | CR_RE));
+    outb_b(R_CR, (uint8_t)(CR_RE | CR_TE));
+    tx_ocupado = 0;
 }
 
 int red_init(void) {
@@ -387,7 +395,7 @@ int red_tx(const uint8_t *marco, int tam) {
     /* F1: una trama en vuelo (flag propio, no el bit OWN: la 8139
        sale de reset con OWN=1 y solo TOK confirma el envio). */
     if (tx_ocupado) {
-        for (k = 0; k < 1000000u; k++) {
+        for (k = 0; k < 10000000u; k++) {
             s = inw_b(R_ISR);
             if (s & (INT_TOK | INT_TER)) break;
             if ((k & 255u) == 0) pause_cpu();
@@ -397,9 +405,18 @@ int red_tx(const uint8_t *marco, int tam) {
             outw_b(R_ISR, (uint16_t)(s & (INT_TOK | INT_TER)));
             if (s & INT_TOK) c_tx_ok++;
             tx_ocupado = 0;
+            tx_to_n = 0;
         } else {
+            /* v2.5: TOK lento bajo carga (QEMU/slirp): presupuesto por
+               iteraciones mucho mayor y descriptor retenido (no se
+               pisa la trama en vuelo); a los 3 timeouts seguidos se
+               resetea el chip para recuperar un TOK perdido. */
             c_tx_err++;
-            tx_ocupado = 0;
+            if (++tx_to_n >= 3) {
+                rx_repara();
+                tx_ocupado = 0;
+                tx_to_n = 0;
+            }
             return -3;
         }
     }
@@ -415,20 +432,32 @@ int red_tx(const uint8_t *marco, int tam) {
     /* Entrega sin OWN: la NIC transmite al escribir TSD. */
     outl_b((int)(R_TSD0 + d * 4), (uint32_t)tam);
     tx_ocupado = 1;
-    for (k = 0; k < 2000000u; k++) {
+    for (k = 0; k < 20000000u; k++) {
         s = inw_b(R_ISR);
         if (s & (INT_TOK | INT_TER)) break;
         if ((k & 255u) == 0) pause_cpu();
     }
     s = inw_b(R_ISR);
-    if (s & (INT_TOK | INT_TER))
+    if (s & (INT_TOK | INT_TER)) {
         outw_b(R_ISR, (uint16_t)(s & (INT_TOK | INT_TER)));
-    tx_ocupado = 0;
-    if (s & INT_TOK) {
-        c_tx_ok++;
-        return orig;
+        tx_ocupado = 0;
+        tx_to_n = 0;
+        if (s & INT_TOK) {
+            c_tx_ok++;
+            return orig;
+        }
+        c_tx_err++;
+        return -3;
     }
+    /* Timeout sin TOK: retener el descriptor (el reintento del
+       llamador reespera en la rama superior); a los 3 seguidos,
+       reset del chip (rx_repara) para recuperar un TOK perdido. */
     c_tx_err++;
+    if (++tx_to_n >= 3) {
+        rx_repara();
+        tx_ocupado = 0;
+        tx_to_n = 0;
+    }
     return -3;
 }
 
@@ -450,6 +479,12 @@ int red_rx(uint8_t *marco, int max) {
        habia texto "llen", no cabecera). der_n cuenta cabeceras
        invalidas seguidas y resetea como en RER. */
     static int der_n = 0;
+    /* v2.5: watchdog de desync silencioso del anillo RX (si rx_pos
+       queda en una cabecera ya consumida, red_rx devuelve 0 para
+       siempre sin disparar der_n/RER; ARP y TCP mueren en silencio).
+       Si el anillo lleva >2 s vacio siendo sondeado, se repara. */
+    static uint32_t vacio_desde = 0;
+    static int vacio_activo = 0;
     if (!presente) return -1;
     if (es_virtio) return vio_rx(marco, max);
     if (!marco || max <= 0) return -2;
@@ -464,7 +499,18 @@ int red_rx(uint8_t *marco, int max) {
     rx_copia(rx_pos, cab, 4);
     estado = cab[0] | (cab[1] << 8);
     tam = cab[2] | (cab[3] << 8);   /* incluye CRC (4 B) */
-    if (!(estado & 0x01)) return 0; /* vacio o ya consumido */
+    if (!(estado & 0x01)) {
+        uint32_t ahora = irq_ticks();
+        if (!vacio_activo) {
+            vacio_activo = 1;
+            vacio_desde = ahora;
+        } else if ((int32_t)(ahora - vacio_desde) > 200u) {
+            vacio_activo = 0;
+            der_n = 0;
+            rx_repara();
+        }
+        return 0; /* vacio o ya consumido */
+    }
     if (tam < 14 + 4 || tam > 1514 + 4) {
         /* Cabecera corrupta (sobreescritura silenciosa en rafaga o
            DMA a medias). Sin avance por cons corrupto: reintentos y
@@ -476,6 +522,7 @@ int red_rx(uint8_t *marco, int max) {
         return 0;
     }
     der_n = 0;
+    vacio_activo = 0;
     util = tam - 4;   /* sin CRC final */
     if (util > max) {
         /* No cabe: se descarta (estadistica) y se avanza. */

@@ -27,5 +27,6 @@ void clearerr(FILE *f);
 int getc(FILE *f);
 int vsnprintf(char *d, unsigned n, const char *fmt,
               __builtin_va_list ap);
+int sscanf(const char *s, const char *fmt, ...);
 
 #endif

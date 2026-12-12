@@ -132,7 +132,7 @@ static void reserva_fijas(void) {
     reserva(0x1A00000, 0x1C00000); /* pilas anon arranque + pool del FS */
     reserva(0x800000, 0xD00000);   /* heap del kernel, dorso, tablas */
     reserva(0xE00000, 0xF00000);   /* pilas de anillo 0 de los procesos */
-    reserva(0x1000000, 0x1800000);   /* F8: cola alta del catalogo (8 MB) */
+    reserva(0x1000000, 0x1A00000);   /* F8: cola alta del catalogo (10 MB, v2.5 JS) */
 }
 
 /* Dorso grande (pantalla completa a 1920x1080x32): bloque contiguo alto
@@ -478,13 +478,13 @@ void pag_inicia(void) {
     /* Identidad del nucleo: 0-4 MB, 4-8 MB, 8-13 MB y el LFB. Todo
        supervisor: ningun proceso puede escribir ahi. */
     uint32_t sup = PAG_PRESENTE | PAG_ESCRITURA;
-    /* 0-2 MB (nucleo), 16-24 MB (cola alta del catalogo ISO),
+    /* 0-2 MB (nucleo), 16-26 MB (cola alta del catalogo ISO),
        26-28 MB (pilas anon de arranque y pool del FS),
        8-13 MB (heap, dorso, tablas). El resto NO se mapea: 2-8 MB
        son para los procesos, y sin mapear aqui no hay aliasing
        entre un marco de usuario y la identidad del nucleo. */
     mapea_rango(0, 0x000000, 0x200000, sup);
-    mapea_rango(0, 0x1000000, 0x1800000, sup); /* F8: cola alta 8 MB */
+    mapea_rango(0, 0x1000000, 0x1A00000, sup); /* F8: cola alta 10 MB */
     mapea_rango(0, 0x1A00000, 0x1C00000, sup);
     mapea_rango(0, 0x800000, 0xD00000, sup);
     mapea_rango(0, 0xE00000, 0xF00000, sup);

@@ -762,6 +762,38 @@ def atiende(cn):
                          [("Content-Type", "text/html"),
                           ("Content-Length", str(len(body)))],
                          body))
+        elif path == "/script1":
+            body = ("<html><head><title>JS1</title></head><body>"
+                    "<p id=\"t\">old</p>"
+                    "<script>document.getElementById(\"t\").textContent"
+                    " = \"JSOK1\";"
+                    "document.write(\"<p>EscritoJS</p>\");"
+                    "document.write(\"<p>\" + (0.1 + 0.2) + \"</p>\");"
+                    "</script>"
+                    "</body></html>").encode("latin1")
+            cn.sendall(resp(200, "OK",
+                         [("Content-Type", "text/html"),
+                          ("Content-Length", str(len(body)))],
+                         body))
+        elif path == "/script2":
+            body = ("<html><head><title>JS2</title></head><body>"
+                    "<script src=\"/hola.js\"></script>"
+                    "<p id=\"u\">old</p>"
+                    "<div id=\"d\">x</div>"
+                    "<script>document.getElementById(\"d\").innerHTML"
+                    " = \"<span>InnerOK</span>\";</script>"
+                    "</body></html>").encode("latin1")
+            cn.sendall(resp(200, "OK",
+                         [("Content-Type", "text/html"),
+                          ("Content-Length", str(len(body)))],
+                         body))
+        elif path == "/hola.js":
+            body = ("document.getElementById(\"u\").textContent"
+                    " = \"ExtJS\";\n").encode("latin1")
+            cn.sendall(resp(200, "OK",
+                         [("Content-Type", "application/javascript"),
+                          ("Content-Length", str(len(body)))],
+                         body))
         elif path == "/img-todo":
             body = ("<html><head><title>Fotos4</title></head><body>"
                     "<h2>Fotos BMP+GIF+PNG+JPG</h2>"

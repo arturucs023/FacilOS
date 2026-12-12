@@ -2602,17 +2602,17 @@ static int http_trae_x_cb(const char *url, const char *metodo,
     /* v2.5: reintentos de apertura (churn): tras descargas grandes el
        primer SYN puede expirar en el driver (TOK lento bajo carga) y
        el reintento inmediato funciona; sin esto la pagina entera
-       caia con un solo fallo transitorio. Ventana por tiempo (90 s):
+       caia con un solo fallo transitorio. Ventana por tiempo (25 s):
        los wedges observados duran decenas de segundos. */
     id = -5;
     {
         unsigned int t0ab = (unsigned)u_ticks();
-        for (intento = 0; intento < 40 && id <= 0; intento++) {
+        for (intento = 0; intento < 12 && id <= 0; intento++) {
             if (intento)
                 u_dormir(250);
             id = u_tcp_abrir(ip, u.puerto, 0);
             if (id <= 0 &&
-                (int)((unsigned)u_ticks() - t0ab) > 9000)
+                (int)((unsigned)u_ticks() - t0ab) > 2500)
                 break;
         }
     }

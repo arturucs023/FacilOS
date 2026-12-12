@@ -16,13 +16,15 @@ void __main(void) {
 #include "ugfx.h"
 #include "utext.h"
 #include "imgdec.h"
+#include "duktape.h"
 #include "fuente/ttf.h"
 
 /* netsurf (Hito 3 NetSurf): visor minimo web/local.
  * fetch (nsfetch) o fichero -> hubbub -> libdom -> select CSS
  * (color/fondo) -> layout de texto -> ventana ugfx con scroll.
  * Imagenes BMP/GIF (libnsbmp/nsgif) + PNG/JPEG propios (imgdec).
- * Sin JS, sin formularios (documentado). -p = resumen a consola. */
+ * JS minimo con Duktape al cierre (document.write/DOM basico);
+ * -p = resumen a consola. */
 
 #define NV_MAXTEXTO (256 * 1024)
 #define NV_MAXFILAS 4096
@@ -175,6 +177,13 @@ typedef struct {
     int nestilo;
     char titulo[NV_MAXTITULO];
     int ntitulo;
+    /* v2.5 JS: scripts recogidos durante el parseo (orden de documento) */
+    char **scripts;          /* textos inline (malloc) o 0 si solo src */
+    char **script_srcs;      /* src externo paralelo o "" */
+    int nscripts, capscripts;
+    char *script_cur;        /* texto del script en curso (realloc) */
+    int script_cur_n, script_cur_cap;
+    char script_src[NV_MAXURL + 1];
     /* v2.4.3-browser: poda del DOM en documentos grandes (ver
        nv_poda_layout): maqueta y libera cada hijo del body/html al
        cerrarse, para que el DOM no crezca con todo el documento. */
@@ -229,6 +238,77 @@ static void nv_txt_nodo(nv_t *e, const unsigned char *p, int n) {
     dom_string_unref(s);
 }
 
+/* v2.5 JS: cierra el script en curso y lo anade a la lista (en orden
+ * de documento). Sin texto ni src no se guarda nada. */
+static void nv_script_libera(nv_t *e) {
+    int i;
+    for (i = 0; i < e->nscripts; i++) {
+        if (e->scripts) u_free(e->scripts[i]);
+        if (e->script_srcs) u_free(e->script_srcs[i]);
+    }
+    if (e->scripts) u_free(e->scripts);
+    if (e->script_srcs) u_free(e->script_srcs);
+    if (e->script_cur) u_free(e->script_cur);
+    e->scripts = 0;
+    e->script_srcs = 0;
+    e->script_cur = 0;
+    e->nscripts = 0;
+    e->capscripts = 0;
+    e->script_cur_n = 0;
+    e->script_cur_cap = 0;
+    e->script_src[0] = 0;
+}
+
+static char *nv_strdup_local(const char *s) {
+    int n = 0, i;
+    char *d;
+    while (s[n]) n++;
+    d = (char *)u_malloc((unsigned)(n + 1));
+    if (!d) return 0;
+    for (i = 0; i < n; i++) d[i] = s[i];
+    d[n] = 0;
+    return d;
+}
+
+static void nv_script_guarda(nv_t *e) {
+    char **ns, **nz, *sc;
+    if (!e->script_cur_n && !e->script_src[0]) return;
+    if (e->nscripts >= e->capscripts) {
+        int nc = e->capscripts ? e->capscripts * 2 : 8;
+        ns = (char **)u_realloc(e->scripts, (unsigned)(nc * (int)sizeof(char *)));
+        nz = (char **)u_realloc(e->script_srcs,
+                                (unsigned)(nc * (int)sizeof(char *)));
+        if (!ns || !nz) {
+            if (e->script_cur) {
+                u_free(e->script_cur);
+                e->script_cur = 0;
+            }
+            e->script_cur_n = 0;
+            e->script_cur_cap = 0;
+            e->script_src[0] = 0;
+            return;
+        }
+        e->scripts = ns;
+        e->script_srcs = nz;
+        e->capscripts = nc;
+    }
+    if (!e->script_cur) {
+        e->script_cur = (char *)u_malloc(1);
+        if (e->script_cur) {
+            e->script_cur[0] = 0;
+            e->script_cur_cap = 1;
+        }
+    }
+    sc = nv_strdup_local(e->script_src);
+    e->scripts[e->nscripts] = e->script_cur;
+    e->script_srcs[e->nscripts] = sc ? sc : nv_strdup_local("");
+    e->nscripts++;
+    e->script_cur = 0;
+    e->script_cur_n = 0;
+    e->script_cur_cap = 0;
+    e->script_src[0] = 0;
+}
+
 static hubbub_error nv_tok(const hubbub_token *tk, void *pw) {
     nv_t *e = (nv_t *)pw;
     hubbub_parser_optparams prm;
@@ -242,7 +322,26 @@ static hubbub_error nv_tok(const hubbub_token *tk, void *pw) {
     if (tk->type == HUBBUB_TOKEN_CHARACTER) {
         const unsigned char *p = tk->data.character.ptr;
         int n = (int)tk->data.character.len;
-        if (e->salta == T_SCRIPT) return HUBBUB_OK;
+        if (e->salta == T_SCRIPT) {
+            /* v2.5 JS: recoger el texto para ejecutarlo al cierre */
+            int k9;
+            if (e->script_cur_n + n < 262144) {
+                if (e->script_cur_n + n + 1 > e->script_cur_cap) {
+                    int nc = e->script_cur_cap ? e->script_cur_cap * 2 : 4096;
+                    char *nb;
+                    while (nc < e->script_cur_n + n + 1) nc *= 2;
+                    nb = (char *)u_realloc(e->script_cur, (unsigned)nc);
+                    if (!nb) return HUBBUB_OK;
+                    e->script_cur = nb;
+                    e->script_cur_cap = nc;
+                }
+                for (k9 = 0; k9 < n; k9++)
+                    e->script_cur[e->script_cur_n + k9] = (char)p[k9];
+                e->script_cur_n += n;
+                e->script_cur[e->script_cur_n] = 0;
+            }
+            return HUBBUB_OK;
+        }
         if (e->salta == T_STYLE) {
             int k;
             for (k = 0; k < n && e->nestilo < NV_MAXCSS - 1; k++)
@@ -268,6 +367,8 @@ static hubbub_error nv_tok(const hubbub_token *tk, void *pw) {
     if (tk->type == HUBBUB_TOKEN_END_TAG) {
         if (e->salta >= 0) {
             if (id == e->salta) {
+                if (id == T_SCRIPT)
+                    nv_script_guarda(e);
                 e->salta = -1;
                 prm.content_model.model =
                     HUBBUB_CONTENT_MODEL_PCDATA;
@@ -303,6 +404,28 @@ static hubbub_error nv_tok(const hubbub_token *tk, void *pw) {
     }
     if (e->salta >= 0) return HUBBUB_OK;
     if (id == T_SCRIPT || id == T_STYLE || id == T_TITLE) {
+        if (id == T_SCRIPT) {
+            /* v2.5 JS: empezar captura y leer src si lo hay */
+            uint32_t ai9;
+            e->script_cur_n = 0;
+            if (e->script_cur) e->script_cur[0] = 0;
+            e->script_src[0] = 0;
+            for (ai9 = 0; ai9 < tk->data.tag.n_attributes; ai9++) {
+                const hubbub_attribute *at =
+                    &tk->data.tag.attributes[ai9];
+                if (at->name.len == 3 &&
+                    (at->name.ptr[0] == 's' || at->name.ptr[0] == 'S') &&
+                    (at->name.ptr[1] == 'r' || at->name.ptr[1] == 'R') &&
+                    (at->name.ptr[2] == 'c' || at->name.ptr[2] == 'C')) {
+                    size_t vl = at->value.len;
+                    size_t q9;
+                    if (vl > (size_t)NV_MAXURL) vl = NV_MAXURL;
+                    for (q9 = 0; q9 < vl; q9++)
+                        e->script_src[q9] = (char)at->value.ptr[q9];
+                    e->script_src[vl] = 0;
+                }
+            }
+        }
         e->salta = id;
         prm.content_model.model = id == T_TITLE ?
             HUBBUB_CONTENT_MODEL_RCDATA : HUBBUB_CONTENT_MODEL_CDATA;
@@ -3950,6 +4073,776 @@ static void nv_poda_layout(void) {
     NV_pu.podar_padre = 0;
 }
 
+/* ---- v2.5 JS (Duktape): se ejecuta al cierre, antes del layout
+ * final. Fase 1: scripts inline y externos en orden de documento,
+ * console.log a serie, document.write (se parsea como fragmento en
+ * el body al final), getElementById/createElement/
+ * getElementsByTagName, textContent/innerHTML/get-setAttribute,
+ * appendChild, body/head/documentElement, alert y onload. Los
+ * scripts NO corren durante el parseo (no hay parser-inserted
+ * semantics todavia): un script no ve el DOM posterior a el ni
+ * document.write se inserta en su sitio, sino al final del body. ---- */
+static long NV_js_pasos = 0;
+
+duk_bool_t dukky_check_timeout(void *udata) {
+    (void)udata;
+    return (++NV_js_pasos > 30000000L) ? 1 : 0;
+}
+
+static void *nv_js_alloc(void *udata, duk_size_t sz) {
+    (void)udata;
+    return u_malloc((int)sz);
+}
+static void *nv_js_realloc(void *udata, void *p, duk_size_t sz) {
+    (void)udata;
+    return u_realloc(p, (int)sz);
+}
+static void nv_js_freefn(void *udata, void *p) {
+    (void)udata;
+    u_free(p);
+}
+static void nv_js_fatal(void *udata, const char *msg) {
+    (void)udata;
+    u_print("JSFATAL ");
+    u_print(msg ? msg : "?");
+    u_print("\n");
+    abort();
+}
+
+/* buffer de document.write */
+static char *NV_js_write = 0;
+static int NV_js_write_n = 0, NV_js_write_cap = 0;
+
+static void nv_js_write_add(const char *s, int n) {
+    int i;
+    if (NV_js_write_n + n > 262144)
+        n = 262144 - NV_js_write_n;
+    if (n <= 0) return;
+    if (NV_js_write_n + n + 1 > NV_js_write_cap) {
+        int nc = NV_js_write_cap ? NV_js_write_cap * 2 : 4096;
+        char *nb;
+        while (nc < NV_js_write_n + n + 1) nc *= 2;
+        nb = (char *)u_realloc(NV_js_write, (unsigned)nc);
+        if (!nb) return;
+        NV_js_write = nb;
+        NV_js_write_cap = nc;
+    }
+    for (i = 0; i < n; i++)
+        NV_js_write[NV_js_write_n + i] = s[i];
+    NV_js_write_n += n;
+    NV_js_write[NV_js_write_n] = 0;
+}
+
+/* Parsea un fragmento HTML dentro de un nodo existente (semilla de
+ * pila = destino), reutilizando el handler de tokens sobre el
+ * documento principal (sigue vivo durante el cierre). */
+static void nv_js_parse_en(dom_node *destino, const char *html, int n) {
+    nv_t frag;
+    hubbub_parser *ps = 0;
+    hubbub_parser_optparams prm;
+    hubbub_error r;
+    int i;
+    uint8_t *b = (uint8_t *)&frag;
+    if (!destino || !html || n <= 0) return;
+    for (i = 0; i < (int)sizeof(frag); i++) b[i] = 0;
+    frag.doc = NV_pu.doc;
+    frag.salta = -1;
+    nv_empuja(&frag, destino, T_OTRO);
+    r = hubbub_parser_create(0, 0, &ps);
+    if (r != HUBBUB_OK || !ps) return;
+    frag.ps = ps;
+    prm.token_handler.handler = nv_tok;
+    prm.token_handler.pw = &frag;
+    r = hubbub_parser_setopt(ps, HUBBUB_PARSER_TOKEN_HANDLER, &prm);
+    if (r == HUBBUB_OK) {
+        prm.error_handler.handler = nv_hubbub_err;
+        prm.error_handler.pw = &frag;
+        r = hubbub_parser_setopt(ps, HUBBUB_PARSER_ERROR_HANDLER, &prm);
+    }
+    if (r == HUBBUB_OK)
+        r = hubbub_parser_parse_chunk(ps, (const uint8_t *)html,
+                                      (size_t)n);
+    if (r == HUBBUB_OK)
+        r = hubbub_parser_completed(ps);
+    hubbub_parser_destroy(ps);
+    nv_script_libera(&frag);   /* scripts del fragmento: no se ejecutan */
+}
+
+/* Strings crecientes para textContent/innerHTML */
+typedef struct {
+    char *buf;
+    int n, cap;
+} nv_str_t;
+
+static void nv_str_add(nv_str_t *s, const char *p, int n) {
+    int i;
+    if (s->n + n + 1 > s->cap) {
+        int nc = s->cap ? s->cap * 2 : 1024;
+        char *nb;
+        while (nc < s->n + n + 1) nc *= 2;
+        nb = (char *)u_realloc(s->buf, (unsigned)nc);
+        if (!nb) return;
+        s->buf = nb;
+        s->cap = nc;
+    }
+    for (i = 0; i < n; i++)
+        s->buf[s->n + i] = p[i];
+    s->n += n;
+    s->buf[s->n] = 0;
+}
+
+static void nv_js_colecta(dom_node *n, nv_str_t *s, int *pres, int prof) {
+    dom_node *h = 0;
+    if (!n || *pres <= 0 || prof > 48) return;
+    if (dom_node_get_first_child(n, &h) != DOM_NO_ERR || !h) return;
+    while (h) {
+        dom_node *sig = 0;
+        dom_node_type tt = (dom_node_type)0;
+        if (dom_node_get_next_sibling(h, &sig) != DOM_NO_ERR) sig = 0;
+        (*pres)--;
+        if (dom_node_get_node_type(h, &tt) == DOM_NO_ERR) {
+            if (tt == DOM_TEXT_NODE) {
+                dom_string *ds = 0;
+                if (dom_characterdata_get_data(
+                        (dom_characterdata *)h, &ds) == DOM_NO_ERR && ds) {
+                    nv_str_add(s, (const char *)dom_string_data(ds),
+                               (int)dom_string_byte_length(ds));
+                    dom_string_unref(ds);
+                }
+            } else {
+                nv_js_colecta(h, s, pres, prof + 1);
+            }
+        }
+        dom_node_unref(h);
+        h = sig;
+        if (*pres <= 0) break;
+    }
+}
+
+static void nv_js_escape(nv_str_t *s, const char *p, int n) {
+    int i;
+    for (i = 0; i < n; i++) {
+        char c = p[i];
+        if (c == '&') nv_str_add(s, "&amp;", 5);
+        else if (c == '<') nv_str_add(s, "&lt;", 4);
+        else if (c == '>') nv_str_add(s, "&gt;", 4);
+        else nv_str_add(s, &c, 1);
+    }
+}
+
+static void nv_js_serializa(dom_node *n, nv_str_t *s, int *pres, int prof) {
+    dom_node *h = 0;
+    if (!n || *pres <= 0 || prof > 48) return;
+    if (dom_node_get_first_child(n, &h) != DOM_NO_ERR || !h) return;
+    while (h) {
+        dom_node *sig = 0;
+        dom_node_type tt = (dom_node_type)0;
+        if (dom_node_get_next_sibling(h, &sig) != DOM_NO_ERR) sig = 0;
+        (*pres)--;
+        if (dom_node_get_node_type(h, &tt) == DOM_NO_ERR) {
+            if (tt == DOM_TEXT_NODE) {
+                dom_string *ds = 0;
+                if (dom_characterdata_get_data(
+                        (dom_characterdata *)h, &ds) == DOM_NO_ERR && ds) {
+                    nv_js_escape(s, (const char *)dom_string_data(ds),
+                                 (int)dom_string_byte_length(ds));
+                    dom_string_unref(ds);
+                }
+            } else if (tt == DOM_ELEMENT_NODE) {
+                char b[256], nb[16];
+                static const char *attrs[6] = {
+                    "id", "class", "src", "href", "alt", "title"
+                };
+                int ai;
+                if (!nv_nom_el(h, nb)) {
+                    int es_vacio = nv_es_vacio(nv_tag_id(nb, (int)u_strlen(nb)));
+                    nv_str_add(s, "<", 1);
+                    nv_str_add(s, nb, (int)u_strlen(nb));
+                    for (ai = 0; ai < 6; ai++) {
+                        if (!nv_atributo(h, attrs[ai], b, (int)sizeof(b))) {
+                            nv_str_add(s, " ", 1);
+                            nv_str_add(s, attrs[ai],
+                                       (int)u_strlen(attrs[ai]));
+                            nv_str_add(s, "=\"", 2);
+                            nv_js_escape(s, b, (int)u_strlen(b));
+                            nv_str_add(s, "\"", 1);
+                        }
+                    }
+                    nv_str_add(s, ">", 1);
+                    if (!es_vacio) {
+                        nv_js_serializa(h, s, pres, prof + 1);
+                        nv_str_add(s, "</", 2);
+                        nv_str_add(s, nb, (int)u_strlen(nb));
+                        nv_str_add(s, ">", 1);
+                    }
+                }
+            }
+        }
+        dom_node_unref(h);
+        h = sig;
+        if (*pres <= 0) break;
+    }
+}
+
+/* Busca por tag (modo 0, clave en minusculas) o por id (modo 1).
+ * Devuelve nodo con referencia propia (el llamador la transfiere). */
+static dom_node *nv_js_halla(dom_node *n, int modo, const char *clave,
+                             int *pres) {
+    dom_node *h = 0;
+    if (!n || *pres <= 0) return 0;
+    (*pres)--;
+    if (modo == 0) {
+        char b[16];
+        if (!nv_nom_el(n, b) && !u_strcmp(b, clave)) {
+            dom_node_ref(n);
+            return n;
+        }
+    } else {
+        char b[256];
+        if (!nv_atributo(n, "id", b, (int)sizeof(b)) &&
+            !u_strcmp(b, clave)) {
+            dom_node_ref(n);
+            return n;
+        }
+    }
+    if (dom_node_get_first_child(n, &h) != DOM_NO_ERR || !h) return 0;
+    while (h) {
+        dom_node *sig = 0, *f;
+        if (dom_node_get_next_sibling(h, &sig) != DOM_NO_ERR) sig = 0;
+        f = nv_js_halla(h, modo, clave, pres);
+        if (f) {
+            dom_node_unref(h);
+            return f;
+        }
+        dom_node_unref(h);
+        h = sig;
+        if (*pres <= 0) break;
+    }
+    return 0;
+}
+
+static void nv_js_vacia(dom_node *n) {
+    dom_node *h = 0;
+    if (!n) return;
+    if (dom_node_get_first_child(n, &h) != DOM_NO_ERR || !h) return;
+    while (h) {
+        dom_node *sig = 0, *viejo = 0;
+        if (dom_node_get_next_sibling(h, &sig) != DOM_NO_ERR) sig = 0;
+        if (dom_node_remove_child(n, h, &viejo) == DOM_NO_ERR && viejo)
+            dom_node_unref(viejo);
+        dom_node_unref(h);
+        h = sig;
+    }
+}
+
+static void nv_js_pon_texto(dom_node *n, const char *s, int len) {
+    dom_string *ds = 0;
+    dom_text *tx = 0;
+    dom_node *viejo = 0;
+    if (!n) return;
+    if (dom_string_create((const unsigned char *)s, (unsigned)len,
+                          &ds) != DOM_NO_ERR || !ds)
+        return;
+    if (dom_document_create_text_node(NV_pu.doc, ds,
+            (struct dom_text **)&tx) == DOM_NO_ERR && tx) {
+        if (dom_node_append_child(n, (dom_node *)tx, &viejo) ==
+                DOM_NO_ERR && viejo)
+            dom_node_unref(viejo);
+        dom_node_unref((dom_node *)tx);
+    }
+    dom_string_unref(ds);
+}
+
+static int nv_js_set_atributo(dom_node *n, const char *nom,
+                              const char *val) {
+    dom_string *nm = 0, *v = 0;
+    int r = -1;
+    if (!n || !nom || !val) return -1;
+    if (dom_string_create((const unsigned char *)nom,
+                          (unsigned)u_strlen(nom), &nm) != DOM_NO_ERR ||
+        !nm)
+        return -1;
+    if (dom_string_create((const unsigned char *)val,
+                          (unsigned)u_strlen(val), &v) == DOM_NO_ERR &&
+        v) {
+        if (dom_element_set_attribute((dom_element *)n, nm, v) ==
+            DOM_NO_ERR)
+            r = 0;
+    }
+    if (v) dom_string_unref(v);
+    dom_string_unref(nm);
+    return r;
+}
+
+/* --- bindings Duktape --- */
+static dom_node *nv_js_este(duk_context *ctx) {
+    dom_node *n = 0;
+    duk_push_this(ctx);
+    duk_get_prop_string(ctx, -1, "__n");
+    n = (dom_node *)duk_get_pointer(ctx, -1);
+    duk_pop_2(ctx);
+    return n;
+}
+
+static dom_node *nv_js_arg_nodo(duk_context *ctx, duk_idx_t idx) {
+    dom_node *n = 0;
+    duk_get_prop_string(ctx, idx, "__n");
+    n = (dom_node *)duk_get_pointer(ctx, -1);
+    duk_pop(ctx);
+    return n;
+}
+
+static duk_ret_t nv_js_elem_fin(duk_context *ctx) {
+    dom_node *n = nv_js_este(ctx);
+    if (n) dom_node_unref(n);
+    return 0;
+}
+
+static void nv_js_proxy(duk_context *ctx, dom_node *n, int con_ref) {
+    if (!n) {
+        duk_push_null(ctx);
+        return;
+    }
+    if (con_ref) dom_node_ref(n);
+    duk_push_object(ctx);
+    duk_push_pointer(ctx, n);
+    duk_put_prop_string(ctx, -2, "__n");
+    duk_push_heap_stash(ctx);
+    duk_get_prop_string(ctx, -1, "__elemproto");
+    duk_remove(ctx, -2);
+    duk_set_prototype(ctx, -2);
+    duk_push_c_function(ctx, nv_js_elem_fin, 0);
+    duk_set_finalizer(ctx, -2);
+    duk_push_object(ctx);   /* style vacio: asignaciones silenciosas */
+    duk_put_prop_string(ctx, -2, "style");
+}
+
+static duk_ret_t nv_js_get_text(duk_context *ctx) {
+    dom_node *n = nv_js_este(ctx);
+    nv_str_t s;
+    int pres = 200000;
+    s.buf = 0;
+    s.n = 0;
+    s.cap = 0;
+    if (n) nv_js_colecta(n, &s, &pres, 0);
+    duk_push_lstring(ctx, s.buf ? s.buf : "", (duk_size_t)s.n);
+    if (s.buf) u_free(s.buf);
+    return 1;
+}
+
+static duk_ret_t nv_js_set_text(duk_context *ctx) {
+    dom_node *n = nv_js_este(ctx);
+    const char *str = duk_to_string(ctx, 0);
+    if (n && str) {
+        nv_js_vacia(n);
+        nv_js_pon_texto(n, str, (int)u_strlen(str));
+    }
+    duk_push_undefined(ctx);
+    return 1;
+}
+
+static duk_ret_t nv_js_get_inner(duk_context *ctx) {
+    dom_node *n = nv_js_este(ctx);
+    nv_str_t s;
+    int pres = 200000;
+    s.buf = 0;
+    s.n = 0;
+    s.cap = 0;
+    if (n) nv_js_serializa(n, &s, &pres, 0);
+    duk_push_lstring(ctx, s.buf ? s.buf : "", (duk_size_t)s.n);
+    if (s.buf) u_free(s.buf);
+    return 1;
+}
+
+static duk_ret_t nv_js_set_inner(duk_context *ctx) {
+    dom_node *n = nv_js_este(ctx);
+    const char *str = duk_to_string(ctx, 0);
+    if (n && str) {
+        nv_js_vacia(n);
+        nv_js_parse_en(n, str, (int)u_strlen(str));
+    }
+    duk_push_undefined(ctx);
+    return 1;
+}
+
+static duk_ret_t nv_js_get_tag(duk_context *ctx) {
+    dom_node *n = nv_js_este(ctx);
+    char b[16], up[16];
+    int i;
+    if (!n || nv_nom_el(n, b)) {
+        duk_push_undefined(ctx);
+        return 1;
+    }
+    for (i = 0; b[i]; i++)
+        up[i] = (char)(b[i] >= 'a' && b[i] <= 'z' ? b[i] - 32 : b[i]);
+    up[i] = 0;
+    duk_push_string(ctx, up);
+    return 1;
+}
+
+static duk_ret_t nv_js_get_id(duk_context *ctx) {
+    dom_node *n = nv_js_este(ctx);
+    char b[256];
+    if (n && !nv_atributo(n, "id", b, (int)sizeof(b)))
+        duk_push_string(ctx, b);
+    else
+        duk_push_string(ctx, "");
+    return 1;
+}
+
+static duk_ret_t nv_js_set_id(duk_context *ctx) {
+    dom_node *n = nv_js_este(ctx);
+    if (n) nv_js_set_atributo(n, "id", duk_to_string(ctx, 0));
+    duk_push_undefined(ctx);
+    return 1;
+}
+
+static duk_ret_t nv_js_get_class(duk_context *ctx) {
+    dom_node *n = nv_js_este(ctx);
+    char b[256];
+    if (n && !nv_atributo(n, "class", b, (int)sizeof(b)))
+        duk_push_string(ctx, b);
+    else
+        duk_push_string(ctx, "");
+    return 1;
+}
+
+static duk_ret_t nv_js_set_class(duk_context *ctx) {
+    dom_node *n = nv_js_este(ctx);
+    if (n) nv_js_set_atributo(n, "class", duk_to_string(ctx, 0));
+    duk_push_undefined(ctx);
+    return 1;
+}
+
+static duk_ret_t nv_js_append(duk_context *ctx) {
+    dom_node *n = nv_js_este(ctx);
+    dom_node *hijo = nv_js_arg_nodo(ctx, 0);
+    if (n && hijo) {
+        dom_node *viejo = 0;
+        if (dom_node_append_child(n, hijo, &viejo) == DOM_NO_ERR &&
+            viejo)
+            dom_node_unref(viejo);
+    }
+    duk_push_this(ctx);
+    return 1;
+}
+
+static duk_ret_t nv_js_set_attr(duk_context *ctx) {
+    dom_node *n = nv_js_este(ctx);
+    if (n && duk_get_top(ctx) >= 2)
+        nv_js_set_atributo(n, duk_to_string(ctx, 0),
+                           duk_to_string(ctx, 1));
+    duk_push_undefined(ctx);
+    return 1;
+}
+
+static duk_ret_t nv_js_get_attr(duk_context *ctx) {
+    dom_node *n = nv_js_este(ctx);
+    char b[512];
+    if (n && duk_get_top(ctx) >= 1 &&
+        !nv_atributo(n, duk_to_string(ctx, 0), b, (int)sizeof(b)))
+        duk_push_string(ctx, b);
+    else
+        duk_push_null(ctx);
+    return 1;
+}
+
+static duk_ret_t nv_js_doc_write(duk_context *ctx) {
+    duk_idx_t i, n = duk_get_top(ctx);
+    for (i = 0; i < n; i++) {
+        const char *s = duk_safe_to_string(ctx, i);
+        if (s) nv_js_write_add(s, (int)u_strlen(s));
+    }
+    duk_push_undefined(ctx);
+    return 1;
+}
+
+static duk_ret_t nv_js_doc_writeln(duk_context *ctx) {
+    duk_idx_t i, n = duk_get_top(ctx);
+    for (i = 0; i < n; i++) {
+        const char *s = duk_safe_to_string(ctx, i);
+        if (s) nv_js_write_add(s, (int)u_strlen(s));
+    }
+    nv_js_write_add("\n", 1);
+    duk_push_undefined(ctx);
+    return 1;
+}
+
+static duk_ret_t nv_js_get_by_id(duk_context *ctx) {
+    const char *id = duk_to_string(ctx, 0);
+    int pres = 300000;
+    dom_node *f = 0;
+    if (id && NV_pu.doc)
+        f = nv_js_halla((dom_node *)NV_pu.doc, 1, id, &pres);
+    if (f)
+        nv_js_proxy(ctx, f, 0);   /* halla ya dio referencia propia */
+    else
+        duk_push_null(ctx);
+    return 1;
+}
+
+static duk_ret_t nv_js_create_el(duk_context *ctx) {
+    const char *tag = duk_to_string(ctx, 0);
+    dom_string *nm = 0;
+    dom_element *el = 0;
+    char b[32];
+    int i;
+    if (!tag || !NV_pu.doc) {
+        duk_push_null(ctx);
+        return 1;
+    }
+    for (i = 0; tag[i] && i < 31; i++) {
+        char c = tag[i];
+        b[i] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+    }
+    b[i] = 0;
+    if (dom_string_create((const unsigned char *)b, (unsigned)i,
+                          &nm) != DOM_NO_ERR || !nm) {
+        duk_push_null(ctx);
+        return 1;
+    }
+    if (dom_document_create_element(NV_pu.doc, nm, &el) != DOM_NO_ERR ||
+        !el) {
+        dom_string_unref(nm);
+        duk_push_null(ctx);
+        return 1;
+    }
+    dom_string_unref(nm);
+    nv_js_proxy(ctx, (dom_node *)el, 0);   /* create-owned ref */
+    return 1;
+}
+
+static void nv_js_colecta_tag(dom_node *n, const char *clave,
+                              duk_context *ctx, duk_idx_t arr, int *cnt,
+                              int *pres, int prof) {
+    dom_node *h = 0;
+    char b[16];
+    if (!n || *pres <= 0 || prof > 48) return;
+    if (!nv_nom_el(n, b) && !u_strcmp(b, clave)) {
+        nv_js_proxy(ctx, n, 1);
+        duk_put_prop_index(ctx, arr, (duk_idx_t)*cnt);
+        (*cnt)++;
+    }
+    (*pres)--;
+    if (dom_node_get_first_child(n, &h) != DOM_NO_ERR || !h) return;
+    while (h) {
+        dom_node *sig = 0;
+        if (dom_node_get_next_sibling(h, &sig) != DOM_NO_ERR) sig = 0;
+        nv_js_colecta_tag(h, clave, ctx, arr, cnt, pres, prof + 1);
+        dom_node_unref(h);
+        h = sig;
+        if (*pres <= 0) break;
+    }
+}
+
+static duk_ret_t nv_js_get_by_tag(duk_context *ctx) {
+    const char *tag = duk_to_string(ctx, 0);
+    char b[32];
+    int i, cnt = 0, pres = 300000;
+    duk_idx_t arr;
+    if (!tag) tag = "";
+    for (i = 0; tag[i] && i < 31; i++) {
+        char c = tag[i];
+        b[i] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+    }
+    b[i] = 0;
+    duk_push_array(ctx);
+    arr = duk_get_top_index(ctx);
+    if (NV_pu.doc)
+        nv_js_colecta_tag((dom_node *)NV_pu.doc, b, ctx, arr, &cnt,
+                          &pres, 0);
+    return 1;
+}
+
+static duk_ret_t nv_js_cons_log(duk_context *ctx) {
+    duk_idx_t i, n = duk_get_top(ctx);
+    for (i = 0; i < n; i++) {
+        if (i > 0) u_print(" ");
+        u_print(duk_safe_to_string(ctx, i));
+    }
+    u_print("\n");
+    duk_push_undefined(ctx);
+    return 1;
+}
+
+static duk_ret_t nv_js_alert(duk_context *ctx) {
+    u_print("[alert] ");
+    if (duk_get_top(ctx) >= 1)
+        u_print(duk_safe_to_string(ctx, 0));
+    u_print("\n");
+    duk_push_undefined(ctx);
+    return 1;
+}
+
+static void nv_js_def_acc(duk_context *ctx, const char *nom,
+                          duk_c_function getf, duk_c_function setf) {
+    duk_idx_t obj = duk_get_top_index(ctx);
+    duk_uint_t flags = DUK_DEFPROP_CONFIGURABLE |
+                       DUK_DEFPROP_HAVE_CONFIGURABLE | DUK_DEFPROP_FORCE;
+    duk_push_string(ctx, nom);
+    if (getf) {
+        duk_push_c_function(ctx, getf, 0);
+        flags |= DUK_DEFPROP_HAVE_GETTER;
+    }
+    if (setf) {
+        duk_push_c_function(ctx, setf, 1);
+        flags |= DUK_DEFPROP_HAVE_SETTER;
+    }
+    duk_def_prop(ctx, obj, flags);
+}
+
+static void nv_js_ini(duk_context *ctx) {
+    int pres;
+    dom_node *n;
+    /* prototipo de elemento (en el stash) */
+    duk_push_heap_stash(ctx);
+    duk_push_object(ctx);
+    nv_js_def_acc(ctx, "textContent", nv_js_get_text, nv_js_set_text);
+    nv_js_def_acc(ctx, "innerHTML", nv_js_get_inner, nv_js_set_inner);
+    nv_js_def_acc(ctx, "tagName", nv_js_get_tag, 0);
+    nv_js_def_acc(ctx, "id", nv_js_get_id, nv_js_set_id);
+    nv_js_def_acc(ctx, "className", nv_js_get_class, nv_js_set_class);
+    duk_push_c_function(ctx, nv_js_append, 1);
+    duk_put_prop_string(ctx, -2, "appendChild");
+    duk_push_c_function(ctx, nv_js_set_attr, 2);
+    duk_put_prop_string(ctx, -2, "setAttribute");
+    duk_push_c_function(ctx, nv_js_get_attr, 1);
+    duk_put_prop_string(ctx, -2, "getAttribute");
+    duk_put_prop_string(ctx, -2, "__elemproto");
+    duk_pop(ctx);
+    /* console */
+    duk_push_object(ctx);
+    duk_push_c_function(ctx, nv_js_cons_log, DUK_VARARGS);
+    duk_put_prop_string(ctx, -2, "log");
+    duk_push_c_function(ctx, nv_js_cons_log, DUK_VARARGS);
+    duk_put_prop_string(ctx, -2, "info");
+    duk_push_c_function(ctx, nv_js_cons_log, DUK_VARARGS);
+    duk_put_prop_string(ctx, -2, "warn");
+    duk_push_c_function(ctx, nv_js_cons_log, DUK_VARARGS);
+    duk_put_prop_string(ctx, -2, "error");
+    duk_put_global_string(ctx, "console");
+    /* document */
+    duk_push_object(ctx);
+    duk_push_c_function(ctx, nv_js_doc_write, DUK_VARARGS);
+    duk_put_prop_string(ctx, -2, "write");
+    duk_push_c_function(ctx, nv_js_doc_writeln, DUK_VARARGS);
+    duk_put_prop_string(ctx, -2, "writeln");
+    duk_push_c_function(ctx, nv_js_get_by_id, 1);
+    duk_put_prop_string(ctx, -2, "getElementById");
+    duk_push_c_function(ctx, nv_js_create_el, 1);
+    duk_put_prop_string(ctx, -2, "createElement");
+    duk_push_c_function(ctx, nv_js_get_by_tag, 1);
+    duk_put_prop_string(ctx, -2, "getElementsByTagName");
+    if (NV_pu.doc) {
+        pres = 300000;
+        n = nv_js_halla((dom_node *)NV_pu.doc, 0, "body", &pres);
+        if (n) {
+            nv_js_proxy(ctx, n, 0);
+            duk_put_prop_string(ctx, -2, "body");
+        }
+        pres = 300000;
+        n = nv_js_halla((dom_node *)NV_pu.doc, 0, "head", &pres);
+        if (n) {
+            nv_js_proxy(ctx, n, 0);
+            duk_put_prop_string(ctx, -2, "head");
+        }
+        pres = 300000;
+        n = nv_js_halla((dom_node *)NV_pu.doc, 0, "html", &pres);
+        if (n) {
+            nv_js_proxy(ctx, n, 0);
+            duk_put_prop_string(ctx, -2, "documentElement");
+        }
+    }
+    duk_put_global_string(ctx, "document");
+    /* navigator / location / alert / window */
+    duk_push_object(ctx);
+    duk_push_string(ctx, "FacilOS32-HTTP/0.1");
+    duk_put_prop_string(ctx, -2, "userAgent");
+    duk_put_global_string(ctx, "navigator");
+    duk_push_object(ctx);
+    duk_push_string(ctx, NV_base);
+    duk_put_prop_string(ctx, -2, "href");
+    duk_put_global_string(ctx, "location");
+    duk_push_c_function(ctx, nv_js_alert, 1);
+    duk_put_global_string(ctx, "alert");
+    duk_push_global_object(ctx);
+    duk_dup_top(ctx);
+    duk_put_global_string(ctx, "window");
+}
+
+static void nv_js_ejecuta_todo(void) {
+    duk_context *ctx;
+    int i;
+    if (!NV_pu.nscripts) return;
+    NV_js_write_n = 0;
+    if (NV_js_write) NV_js_write[0] = 0;
+    ctx = duk_create_heap(nv_js_alloc, nv_js_realloc, nv_js_freefn,
+                          NULL, nv_js_fatal);
+    if (!ctx) {
+        nv_script_libera(&NV_pu);
+        return;
+    }
+    nv_js_ini(ctx);
+    for (i = 0; i < NV_pu.nscripts; i++) {
+        const char *txt = NV_pu.scripts[i];
+        char *ext = 0;
+        duk_ret_t rc;
+        if (NV_pu.script_srcs[i] && NV_pu.script_srcs[i][0]) {
+            nsfetch_res_t rr;
+            txt = "";
+            if (!nv_resuelve(NV_pu.script_srcs[i], NV_tmpurl) &&
+                nv_es_url(NV_tmpurl) &&
+                nsfetch_get_ck_dyn(NV_tmpurl, &rr, 1048576, 12000u) ==
+                    NSFETCH_OK &&
+                rr.cuerpo) {
+                /* el bufer dinamico no lleva NUL: copiar terminado */
+                ext = (char *)u_malloc((unsigned)(rr.tam + 1));
+                if (ext) {
+                    int q;
+                    for (q = 0; q < rr.tam; q++) ext[q] = rr.cuerpo[q];
+                    ext[rr.tam] = 0;
+                    txt = ext;
+                }
+                u_free((void *)rr.cuerpo);
+            }
+        }
+        if (txt && txt[0]) {
+            NV_js_pasos = 0;
+            rc = duk_peval_string(ctx, txt);
+            if (rc != 0) {
+                u_print("JSERR ");
+                u_print(duk_safe_to_string(ctx, -1));
+                u_print("\n");
+            }
+            duk_pop(ctx);
+        }
+        if (ext) u_free(ext);
+    }
+    duk_get_global_string(ctx, "onload");
+    if (duk_is_callable(ctx, -1)) {
+        NV_js_pasos = 0;
+        if (duk_pcall(ctx, 0) != 0) {
+            u_print("JSERR onload ");
+            u_print(duk_safe_to_string(ctx, -1));
+            u_print("\n");
+        }
+    }
+    duk_pop(ctx);
+    if (NV_js_write_n > 0 && NV_pu.doc) {
+        int pres = 300000;
+        dom_node *body =
+            nv_js_halla((dom_node *)NV_pu.doc, 0, "body", &pres);
+        if (body) {
+            nv_js_parse_en(body, NV_js_write, NV_js_write_n);
+            dom_node_unref(body);
+        }
+        NV_js_write_n = 0;
+        if (NV_js_write) NV_js_write[0] = 0;
+    }
+    duk_destroy_heap(ctx);
+    nv_script_libera(&NV_pu);
+}
+
 /* v2.5: cierre comun (buffered y streaming): completa el parseo,
    titulo, CSS si falta, recorrido final y limpieza. */
 static int nv_doc_cierre(hubbub_parser *ps, hubbub_error r) {
@@ -3982,6 +4875,8 @@ static int nv_doc_cierre(hubbub_parser *ps, hubbub_error r) {
         NV_img_t0 = (unsigned)u_ticks();
         NV_img_agotado = 0;
     }
+    /* v2.5 JS: ejecutar los scripts recogidos antes del layout */
+    nv_js_ejecuta_todo();
     /* vuelca el arbol a filas de texto */
     nv_recorre((dom_node *)doc, 0);
     /* cierra la linea en curso */
@@ -4649,6 +5544,17 @@ static int nv_modo_p(const char *resto) {
         nv_ok(nv_pagina("http://10.0.2.2:18080/img-real") == 0,
               "imgreal-carga");
         nv_ok(nv_contiene("TrasFotoReal"), "imgreal-texto");
+        /* v2.5 JS (Duktape): inline (textContent + document.write +
+           aritmetica FPU), externo (src) e innerHTML con fragmento. */
+        nv_ok(nv_pagina("http://10.0.2.2:18080/script1") == 0,
+              "js-carga");
+        nv_ok(nv_contiene("JSOK1"), "js-dom");
+        nv_ok(nv_contiene("EscritoJS"), "js-write");
+        nv_ok(nv_contiene("0.30000000000000004"), "js-fpu");
+        nv_ok(nv_pagina("http://10.0.2.2:18080/script2") == 0,
+              "js2-carga");
+        nv_ok(nv_contiene("ExtJS"), "js-ext");
+        nv_ok(nv_contiene("InnerOK"), "js-inner");
         /* v2.5: pagina >512K por streaming (entera, sin truncar) */
         nv_ok(nv_pagina("http://10.0.2.2:18080/enorme") == 0,
               "enorme-carga");

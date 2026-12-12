@@ -90,18 +90,47 @@ tope) sino el DOM y el heap de usuario (~1,9 MB). Cambios:
 **Churn TCP (mitigado)**: tras descargas grandes en ráfaga, el primer
 SYN de la conexión siguiente puede expirar en el driver (TOK lento
 bajo carga en QEMU) y tumbar la carga entera en cadena. Mitigación:
-`http_trae_x_cb` reintenta la apertura en una ventana de 90 s, como
+`http_trae_x_cb` reintenta la apertura en una ventana de 25 s, como
 ya hacía HTTPS (este con 1 reintento). Regresión dedicada: `t_churn` (120 fetches pequeños + 12
 descargas de foto de ~570 KB + recuperación, en el FULL). La causa
 raíz en el driver RTL8139 (TOK tardío que deja `tx_ocupado` obsoleto)
 queda como trabajo de kernel aparte si se quiere eliminar el
 transitorio en vez de absorberlo.
 
+## JS con Duktape (fase 1, v2.5)
+
+Motor Duktape 2.7 (amalgama vendorizada en thirdparty, MIT) enlazado
+solo en netsurf, con configuración freestanding propia en su
+`duk_custom.h` (sin rama Win32: detección desactivada en la config
+stock vendorizada) y tiempo/matemáticas/`strtod`/`sscanf`/
+`setjmp` propios en `nsshim.c` (x87 en asm; la FPU de usuario está
+activa, CR0.EM=0, pero el kernel no la salva en cambios de contexto:
+si otro proceso usa x87 a mitad de un script largo podría corromperse
+— documentado, fase futura si molesta).
+
+Alcance de esta fase: los `<script>` (inline y `src`, en orden de
+documento) se recogen durante el parseo y se ejecutan **al cierre**,
+antes del layout final. `document.write` se acumula y se parsea como
+fragmento al final del body; `getElementById`, `createElement`,
+`getElementsByTagName`, `textContent`, `innerHTML` (parseo de
+fragmento real sobre el nodo), `appendChild`, `set/getAttribute`,
+`body/head/documentElement`, `console.*` (a serie), `alert`,
+`navigator.userAgent`, `location.href` y `window.onload` al final.
+Los scripts insertados por `document.write` no se ejecutan, los
+eventos no se disparan y un script no ve el DOM posterior a él
+(no hay semántica parser-inserted todavía). Límite de pasos por
+script vía el gancho de timeout (30M). Verificado en la batería
+(`js-dom/write/fpu/ext/inner`: `0.1+0.2` da `0.30000000000000004`).
+
+La cola alta del catálogo creció a 10 MB con Duktape (ventana en
+`pag.c` + `build32.py`); `cd.c` (`CD_ALTO_MAX`) y el cargador
+(`lee_origen` en `exec.c`, que antes enmascaraba lecturas cortas)
+van alineados: con el tope viejo de 8 MB, `t_font` (último del
+catálogo) se cargaba truncado y fallaba en silencio.
+
 ## Pendiente (orden)
 
-1. JS (fase propia: libm/`strtod`/`struct tm` en nslibc, Duktape
-   freestanding, bindings minimos; antes hizo falta DOM, ya esta).
-2. JPEG progresivo + inflate PNG en streaming (decodificar sin
+1. JPEG progresivo + inflate PNG en streaming (decodificar sin
    buffer entero: hoy el crudo limita el PNG grande).
 3. Ventana de layout deslizante si se quieren ver las 100 MB enteras
    haciendo scroll (hoy filas/texto acotados al principio).
