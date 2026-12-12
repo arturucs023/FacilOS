@@ -391,7 +391,15 @@ int u_dns_cache_viva(unsigned int ins, unsigned int ttl,
 #define U_HTTP_ST_CUERPO 2     /* leyendo cuerpo */
 #define U_HTTP_ST_OK 3         /* mensaje completo */
 #define U_HTTP_ST_ERR -1       /* error (ver r->err) */
-typedef struct {
+/* v2.5: callbacks de streaming (cuerpo sin acumular en buffer).
+   cuerpo_cb recibe los bytes de cuerpo tal como llegan (0 ok,
+   !=0 aborta con err=-9). cab_cb se invoca tras parsear las
+   cabeceras y antes del primer byte de cuerpo (puede abortar
+   devolviendo !=0, p. ej. ante una redireccion). */
+typedef int (*u_http_rx_cb)(const unsigned char *d, int n, void *pw);
+typedef struct u_http_res_s u_http_res_t;
+typedef int (*u_http_cab_cb)(u_http_res_t *r, void *pw);
+struct u_http_res_s {
     int estado;                /* U_HTTP_ST_* */
     int err;                   /* 0 ok; neg: ver u_http_trae */
     int codigo;                /* 100..599, 0 si aun no hay linea */
@@ -414,7 +422,11 @@ typedef struct {
     char ch_lin[32];           /* linea de tamano/trailer en curso */
     int ch_nlin;               /* bytes en ch_lin */
     int ch_crlf;               /* 0 nada, 1 vista '\r' (fin de datos) */
-} u_http_res_t;
+    /* v2.5 streaming: 0 = acumular en buffer (clasico) */
+    u_http_rx_cb cuerpo_cb;
+    u_http_cab_cb cab_cb;
+    void *cuerpo_pw;
+};
 typedef struct {
     char host[256];            /* minusculas, sin punto final */
     unsigned short puerto;     /* 1..65535, 80/443 por defecto */
@@ -479,6 +491,15 @@ int u_http_trae_x(const char *url, const char *metodo, const char *extra,
                   const unsigned char *post, int npost, u_http_res_t *r,
                   unsigned char *cuerpo, int capcuerpo,
                   unsigned int espera_ms);
+/* v2.5: como u_http_trae_x pero el cuerpo va al callback por trozos
+   (sin acumular; cuerpo/capcuerpo se ignoran, pasar 0/0). Devuelve
+   los mismos codigos, mas -9 si cab_cb/cuerpo_cb abortan (r->codigo
+   y cabeceras quedan rellenos si hubo linea de estado). */
+int u_http_trae_stream(const char *url, const char *metodo,
+                       const char *extra, const unsigned char *post,
+                       int npost, u_http_res_t *r,
+                       u_http_rx_cb cb, u_http_cab_cb cab_cb,
+                       void *pw, unsigned int espera_ms);
 /* Construye peticion POST en sal (como u_http_pide pero con
    Content-Length: npost y Content-Type: application/x-www-form-
    urlencoded; el cuerpo se envia aparte). Mismos codigos. */

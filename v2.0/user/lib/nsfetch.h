@@ -10,7 +10,9 @@
 #define NSFETCH_E_URL 2     /* URL invalida o esquema no soportado */
 #define NSFETCH_E_DNS 3
 #define NSFETCH_E_REDIR 4   /* demasiadas redirecciones (max 3) */
-#define NSFETCH_E_CUERPO 5  /* cuerpo > 256K */
+#define NSFETCH_E_CUERPO 5  /* cuerpo > tope (ya casi no se usa: se trunca) */
+#define NSFETCH_E_HTTP 6    /* respuesta no-2xx (codigo en *pcodigo) */
+#define NSFETCH_E_TIPO 7    /* Content-Type no es HTML (usar fetch buffered) */
 
 typedef struct {
     const char *cuerpo;     /* cuerpo HTTP (NUL tras tam) */
@@ -46,5 +48,18 @@ int nsfetch_trae_x(const char *url, const char *metodo, const char *extra,
                    const unsigned char *post, int npost, u_http_res_t *r,
                    unsigned char *cuerpo, int cap, unsigned espera,
                    unsigned *psuite, int *pdetalle);
+
+/* v2.5: GET en streaming con galletas y redirecciones (max 3). El
+   cuerpo se entrega por trozos a cb (sin acumular: paginas de
+   cualquier tamano). cb devuelve 0 ok; !=0 aborta (E_RED).
+   Devuelve NSFETCH_OK solo con respuesta 2xx ya entregada;
+   E_HTTP si no-2xx (codigo en *pcodigo), E_TIPO si el Content-Type
+   no anuncia HTML, E_REDIR tras >3 saltos. pcodigo/pdetalle pueden
+   ser 0. final/capfinal (opcionales): URL tras las redirecciones
+   (para resolver relativas; durante el cuerpo vale la pedida). */
+typedef int (*nsfetch_rx_cb)(const unsigned char *d, int n, void *pw);
+int nsfetch_get_stream(const char *url, nsfetch_rx_cb cb, void *pw,
+                       int *pcodigo, int *pdetalle,
+                       char *final, int capfinal);
 
 #endif

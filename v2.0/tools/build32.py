@@ -653,7 +653,7 @@ _fin = PAYLOAD_LBA + _ncd
 struct.pack_into("<I", pvd, 80, _fin)
 struct.pack_into(">I", pvd, 84, _fin)
 wsec(16, pvd)
-out_iso = ISO_DIR / "FacilOS-v2.4.3.iso"   # v2.4.3 (rama propia; v2.4.x intactas)
+out_iso = ISO_DIR / "FacilOS-v2.5.iso"   # v2.5 (rama propia; v2.4.3 intacta)
 _iso = bytearray(_fin * 2048)
 for _k in range(_fin):
     _iso[_k * 2048:(_k + 1) * 2048] = iso_sec.get(_k, bytes(2048))

@@ -2031,6 +2031,9 @@ void u_http_res_inicia(u_http_res_t *r) {
     r->ch_crlf = 0;
     r->ip = 0;
     r->puerto = 0;
+    r->cuerpo_cb = 0;
+    r->cab_cb = 0;
+    r->cuerpo_pw = 0;
     http_hlen = 0;
     for (j = 0; j < (int)sizeof(http_hbuf); j++) http_hbuf[j] = 0;
 }
@@ -2137,6 +2140,19 @@ static int http_ch_avanza(u_http_res_t *r, const unsigned char *d, int *po,
             unsigned int rest = (unsigned int)(n - o);
             unsigned int want = (unsigned int)r->ch_rest;
             unsigned int toma = rest < want ? rest : want;
+            if (r->cuerpo_cb) {
+                /* v2.5 streaming: entregar sin acumular ni tope */
+                if (r->cuerpo_cb(d + o, (int)toma, r->cuerpo_pw)) {
+                    r->estado = U_HTTP_ST_ERR;
+                    r->err = -9;
+                    return -1;
+                }
+                *nbody += (int)toma;
+                r->cuerpo_n += toma;
+                o += (int)toma;
+                r->ch_rest -= (int)toma;
+                continue;
+            }
             if ((unsigned int)(*nbody) + toma > (unsigned int)capcuerpo) {
                 r->estado = U_HTTP_ST_ERR;
                 r->err = -8;
@@ -2174,7 +2190,7 @@ static int http_ch_avanza(u_http_res_t *r, const unsigned char *d, int *po,
 int u_http_res_datos(u_http_res_t *r, const unsigned char *d, int n,
                      unsigned char *cuerpo, int capcuerpo, int *nbody) {
     int o = 0, p, i;
-    if (!r || !d || n < 0 || !cuerpo || !nbody) {
+    if (!r || !d || n < 0 || (!cuerpo && !r->cuerpo_cb) || !nbody) {
         if (r) {
             r->estado = U_HTTP_ST_ERR;
             r->err = -6;
@@ -2236,6 +2252,14 @@ int u_http_res_datos(u_http_res_t *r, const unsigned char *d, int n,
             if (!r->err) r->err = -6;
             return -1;
         }
+        /* v2.5: gancho tras cabeceras (antes del primer byte de
+           cuerpo): abortar aqui deja r->codigo listo para decidir
+           (redireccion/error/tipo) sin entregar cuerpo. */
+        if (r->cab_cb && r->cab_cb(r, r->cuerpo_pw)) {
+            r->estado = U_HTTP_ST_ERR;
+            r->err = -9;
+            return -1;
+        }
         if (r->estado == U_HTTP_ST_OK) {
             return 1;   /* bytes extra tras el fin: ignorar */
         }
@@ -2258,6 +2282,21 @@ int u_http_res_datos(u_http_res_t *r, const unsigned char *d, int n,
             /* v2.4.3-browser: si el trozo trae de mas (fin del cuerpo
                a mitad de record), se toman solo los que faltan. */
             if (rest > need) rest = need;
+            if (r->cuerpo_cb) {
+                if (r->cuerpo_cb(d + o, (int)rest, r->cuerpo_pw)) {
+                    r->estado = U_HTTP_ST_ERR;
+                    r->err = -9;
+                    return -1;
+                }
+                r->cuerpo_n += rest;
+                *nbody = (int)r->cuerpo_n;
+                o = n;
+                if (r->cuerpo_n == r->content_length) {
+                    r->estado = U_HTTP_ST_OK;
+                    return 1;
+                }
+                return 0;
+            }
             if (r->cuerpo_n + rest > (unsigned int)capcuerpo) {
                 r->estado = U_HTTP_ST_ERR;
                 r->err = -8;
@@ -2275,6 +2314,17 @@ int u_http_res_datos(u_http_res_t *r, const unsigned char *d, int n,
             return 0;
         } else {
             int rest = n - o;
+            if (r->cuerpo_cb) {
+                if (r->cuerpo_cb(d + o, rest, r->cuerpo_pw)) {
+                    r->estado = U_HTTP_ST_ERR;
+                    r->err = -9;
+                    return -1;
+                }
+                r->cuerpo_n += (unsigned int)rest;
+                *nbody = (int)r->cuerpo_n;
+                o = n;
+                return 0;
+            }
             if ((unsigned int)(*nbody + rest) > (unsigned int)capcuerpo) {
                 r->estado = U_HTTP_ST_ERR;
                 r->err = -8;
@@ -2494,14 +2544,16 @@ int u_http_cabecera_n(const u_http_res_t *r, const char *nombre, int idx,
 /* Nucleo comun GET/POST (ver u_http_trae_x). metodo "GET" o "POST"
    (0 = GET); extra son cabeceras "N: v\r\n" (p. ej. Cookie);
    post/npost cuerpo a enviar (solo POST). Mismos codigos. */
-static int http_trae_x(const char *url, const char *metodo,
+static int http_trae_x_cb(const char *url, const char *metodo,
                        const char *extra, const unsigned char *post,
                        int npost, u_http_res_t *r, unsigned char *cuerpo,
-                       int capcuerpo, unsigned int espera_ms) {
+                       int capcuerpo, unsigned int espera_ms,
+                       u_http_rx_cb cb, u_http_cab_cb cab_cb, void *pw) {
     u_http_url_t u;
     unsigned int ip, fin;
     int id, k, nbody = 0, posteo = 0, esget = 0;
-    if (!url || !r || !cuerpo || capcuerpo < 1) return -1;
+    if (!url || !r || (!cuerpo && !cb) || (capcuerpo < 1 && !cb))
+        return -1;
     if (!metodo || (metodo[0] == 'G' && metodo[1] == 'E' &&
                     metodo[2] == 'T' && !metodo[3]))
         esget = 1;
@@ -2513,11 +2565,15 @@ static int http_trae_x(const char *url, const char *metodo,
     if (npost < 0 || npost > U_HTTP_MAX_CPO) return -1;
     if (posteo && npost > 0 && !post) return -1;
     if (capcuerpo > U_HTTP_MAX_CPO) capcuerpo = U_HTTP_MAX_CPO;
+    if (cb) capcuerpo = U_HTTP_MAX_CPO;   /* el parser no acumula */
     if (u_http_url(url, &u)) return -2;
     if (!espera_ms) espera_ms = 60000;
     if (espera_ms > 120000) espera_ms = 120000;
     fin = http_ahora() + espera_ms / 10u;
     u_http_res_inicia(r);
+    r->cuerpo_cb = cb;
+    r->cab_cb = cab_cb;
+    r->cuerpo_pw = pw;
     r->puerto = u.puerto;
     if (u.es_ip) {
         ip = u.ip;
@@ -2625,11 +2681,17 @@ static int http_trae_x(const char *url, const char *metodo,
         rr = u_tcp_recibir(id, tb, (int)sizeof(tb),
                            (unsigned short)espera);
         if (rr > 0) {
+            /* v2.5 streaming: plazo por inactividad (una pagina
+               grande en un enlace lento progresa por trozos y no
+               debe abortar por el total). En buffered manda fin. */
+            if (cb)
+                fin = http_ahora() + espera_ms / 10u;
             q = u_http_res_datos(r, tb, rr, cuerpo, capcuerpo,
                                  &nbody);
             if (q > 0) break;
             if (q < 0) {
                 u_tcp_abortar(id);
+                if (r->err == -9) return -9;
                 if (r->err == -7) return -7;
                 if (r->err == -8) return -8;
                 return -6;
@@ -2650,6 +2712,10 @@ static int http_trae_x(const char *url, const char *metodo,
     {
         unsigned char tb[64];
         int rr2;
+        if (cb) {   /* v2.5 streaming: sin chequeo de cola */
+            (void)u_tcp_cerrar(id);
+            return 0;
+        }
         if ((int)(http_ahora() - fin) >= 0) {
             /* Respuesta completa y valida: cierre ordenado aunque
                se agote el tiempo global. */
@@ -2674,16 +2740,30 @@ static int http_trae_x(const char *url, const char *metodo,
 
 int u_http_trae(const char *url, u_http_res_t *r, unsigned char *cuerpo,
                 int capcuerpo, unsigned int espera_ms) {
-    return http_trae_x(url, "GET", 0, 0, 0, r, cuerpo, capcuerpo,
-                       espera_ms);
+    return http_trae_x_cb(url, "GET", 0, 0, 0, r, cuerpo, capcuerpo,
+                          espera_ms, 0, 0, 0);
 }
 
 int u_http_trae_x(const char *url, const char *metodo, const char *extra,
                   const unsigned char *post, int npost, u_http_res_t *r,
                   unsigned char *cuerpo, int capcuerpo,
                   unsigned int espera_ms) {
-    return http_trae_x(url, metodo, extra, post, npost, r, cuerpo,
-                       capcuerpo, espera_ms);
+    return http_trae_x_cb(url, metodo, extra, post, npost, r, cuerpo,
+                          capcuerpo, espera_ms, 0, 0, 0);
+}
+
+/* v2.5: GET/POST con el cuerpo entregado por callback (sin acumular).
+   cuerpo/capcuerpo ignorados (pasar 0/0). Devuelve -9 si cab_cb o el
+   callback de cuerpo abortan (r->codigo/cabeceras ya rellenos). */
+int u_http_trae_stream(const char *url, const char *metodo,
+                       const char *extra, const unsigned char *post,
+                       int npost, u_http_res_t *r,
+                       u_http_rx_cb cb, u_http_cab_cb cab_cb,
+                       void *pw, unsigned int espera_ms) {
+    static unsigned char dummy[64];
+    return http_trae_x_cb(url, metodo, extra, post, npost, r,
+                          dummy, (int)sizeof(dummy), espera_ms,
+                          cb, cab_cb, pw);
 }
 
 /* ---- F7-C: HTML minimo (parser + URL + layout; sin JS/CSS) ----

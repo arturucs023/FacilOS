@@ -30,7 +30,7 @@ TOOLS = BASE / "tools"
 STATE = BASE / "build" / ".ftest_state.json"
 LOGS = BASE / "build" / "logs"
 FULL_SUITE = ["t1_lib", "tutf8", "mem32", "t_cpp", "t_fb", "t_tls", "t_f32", "t_ns", "t_fetch", "t_font", "netsurf -p"]
-TIMEOUT = {"t_fb": 150.0, "t_red": 150.0, "netsurf -p": 240.0}
+TIMEOUT = {"t_fb": 150.0, "t_red": 150.0, "netsurf -p": 900.0}
 DFLT_TO = 60.0
 # fichero -> patron de tests afectados ("*" = todos). Lo no listado
 # con impacto en binario exige FULL (conservador).
@@ -170,8 +170,14 @@ def seleccionar(nivel, tests_pedidos, cambiados):
 def compila_fast(ficheros):
     """Compila (solo sintaxis+objeto a temp) los ficheros cambiados."""
     import tempfile
-    GCC = r"C:\Users\artur\gcc32\mingw32\bin\gcc.exe"
-    GXX = r"C:\Users\artur\gcc32\mingw32\bin\g++.exe"
+    import shutil
+    GCC = (os.environ.get("FACILOS_GCC") or
+           next((p for p in [r"C:\msys64\mingw32\bin\gcc.exe",
+                             r"C:\Users\artur\gcc32\mingw32\bin\gcc.exe"]
+                 if os.path.exists(p)), "gcc.exe"))
+    GXX = (os.environ.get("FACILOS_GXX") or
+           os.path.join(os.path.dirname(GCC), "g++.exe") if
+           os.path.dirname(GCC) else shutil.which("g++") or "g++.exe")
     NASM = str(TOOLS / "nasm" / "nasm-3.01" / "nasm.exe")
     LIB = BASE / "v2.0" / "user" / "lib"
     APPS = BASE / "v2.0" / "user" / "apps"
@@ -288,7 +294,7 @@ def main():
                     choices=["FAST", "INTEGRATION", "FULL"])
     ap.add_argument("--tests", default="")
     ap.add_argument("--iso", default=str(BASE / "build" / "iso" /
-                                         "FacilOS-v2.4.3.iso"))
+                                         "FacilOS-v2.5.iso"))
     ap.add_argument("--stub", action="store_true")
     ap.add_argument("--report", default="")
     a = ap.parse_args()

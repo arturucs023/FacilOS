@@ -1978,15 +1978,6 @@ static void nv_imagen(dom_node *h) {
         for (intento = 0; intento < 3; intento++) {
             ef = nsfetch_get_ck_to(NV_tmpurl, &r, 12000u);
             if (ef == NSFETCH_OK) break;
-            u_print("IMGFETCH ef=");
-            u_print_num(ef);
-            u_print(" cod=");
-            u_print_num(r.codigo);
-            u_print(" det=");
-            u_print_num(r.detalle);
-            u_print(" url=");
-            u_print(NV_tmpurl);
-            u_print("\n");
             u_dormir(500);
         }
         if (ef == NSFETCH_OK &&
@@ -2015,9 +2006,6 @@ static void nv_imagen(dom_node *h) {
                 }
                 return;
             }
-            u_print("IMGDEC tam=");
-            u_print_num(r.tam);
-            u_print("\n");
         }
     }
     if (!nv_atributo(h, "alt", alt, (int)sizeof(alt)) && alt[0])
@@ -2179,8 +2167,6 @@ static void nv_estilo_nodo(dom_node *n) {
             p.font = 0;
             p.font_pw = 0;
             css_error ec = css_stylesheet_create(&p, &hoja);
-            if (ec != CSS_OK || !hoja)
-                u_print("INLFAIL create\n");
             if (ec == CSS_OK && hoja) {
                 css_error e = css_stylesheet_append_data(
                     hoja, (const uint8_t *)st,
@@ -3899,12 +3885,79 @@ static void nv_poda_layout(void) {
     NV_pu.podar_padre = 0;
 }
 
-/* procesa un documento completo; devuelve 0 ok */
-static int nv_procesa(const unsigned char *pg, int n) {
-    dom_document *doc = 0;
-    hubbub_parser *ps = 0;
-    hubbub_parser_optparams prm;
-    hubbub_error r;
+/* v2.5: cierre comun (buffered y streaming): completa el parseo,
+   titulo, CSS si falta, recorrido final y limpieza. */
+static int nv_doc_cierre(hubbub_parser *ps, hubbub_error r) {
+    dom_document *doc = NV_pu.doc;
+    if (r == HUBBUB_OK)
+        r = hubbub_parser_completed(ps);
+    hubbub_parser_destroy(ps);
+    NV_pu.ps = 0;
+    if (NV_pu.poda && NV_pu.css_lista)
+        nv_poda_layout();   /* ultimo lote cerrado, si la pila quedo en la raiz */
+    /* titulo */
+    {
+        int i = 0;
+        while (NV_pu.titulo[i] && i < NV_MAXTITULO - 1) {
+            NV_titulo[i] = NV_pu.titulo[i];
+            i++;
+        }
+        NV_titulo[i] = 0;
+    }
+    /* CSS del <style> + <link rel=stylesheet> (si falla,
+       sigue sin estilos). En poda ya se hizo al empezar el body. */
+    if (!NV_pu.css_lista) {
+        nv_sel_init();
+        NV_nlink = 0;
+        nv_css_links((dom_node *)doc, 0);
+        nv_head_prep((dom_node *)doc, 0);
+        nv_css_ini(NV_pu.nestilo ? NV_pu.estilo : 0,
+                   NV_pu.nestilo);
+        /* presupuesto de imagenes desde el inicio del layout */
+        NV_img_t0 = (unsigned)u_ticks();
+        NV_img_agotado = 0;
+    }
+    /* vuelca el arbol a filas de texto */
+    nv_recorre((dom_node *)doc, 0);
+    /* cierra la linea en curso */
+    if (NV_nfilas < NV_MAXFILAS) {
+        NV_filas[NV_nfilas].len =
+            NV_ntxt - NV_filas[NV_nfilas].ini;
+        if (NV_filas[NV_nfilas].len == 0 &&
+            NV_filas[NV_nfilas].estilo == 0)
+            NV_filas[NV_nfilas].estilo = 1;
+        NV_nfilas++;
+    }
+    /* v2.4.3-browser: y acumulada de las filas (alturas variables). */
+    {
+        int i;
+        for (i = 0; i < NV_nfilas; i++) {
+            int a = NV_filas[i].alto;
+            if (a < 1) a = 1;
+            NV_fy[i + 1] = NV_fy[i] + a;
+        }
+    }
+    /* v2.4.3-browser: liberar libcss_node_data de cada nodo. Sin esto
+       se fuga por pagina y el heap de 1.8M se agota en 2-3 paginas
+       grandes (malloc NULL -> punteros basura en libdom/libcss). */
+    if (NV_css_ok && NV_ntab > 0) {
+        int i;
+        for (i = 0; i < NV_ntab; i++) {
+            if (NV_tabla[i].dato)
+                css_libcss_node_data_handler(&NV_sel,
+                    CSS_NODE_DELETED, 0, NV_tabla[i].nodo, 0,
+                    NV_tabla[i].dato);
+            NV_tabla[i].dato = 0;
+            NV_tabla[i].nodo = 0;
+        }
+        NV_ntab = 0;
+    }
+    dom_node_unref(doc);
+    return r == HUBBUB_OK ? 0 : -3;
+}
+
+/* v2.5: reset de layout compartido (ruta buffered y streaming). */
+static void nv_reset_doc(void) {
     NV_ntxt = 0;
     NV_nfilas = 0;
     NV_nestilos = 0;
@@ -3938,6 +3991,15 @@ static int nv_procesa(const unsigned char *pg, int n) {
     nv_img_libera();
     NV_css_ok = 0;
     nv_linea_nueva();
+}
+
+/* procesa un documento completo; devuelve 0 ok */
+static int nv_procesa(const unsigned char *pg, int n) {
+    dom_document *doc = 0;
+    hubbub_parser *ps = 0;
+    hubbub_parser_optparams prm;
+    hubbub_error r;
+    nv_reset_doc();
     if (!pg || n < 0) return -1;
     if (dom_implementation_create_document(
             DOM_IMPLEMENTATION_HTML, NULL, NULL, NULL, NULL, NULL,
@@ -4009,71 +4071,7 @@ static int nv_procesa(const unsigned char *pg, int n) {
             r = hubbub_parser_parse_chunk(ps, pg, (size_t)n);
         }
     }
-    if (r == HUBBUB_OK)
-        r = hubbub_parser_completed(ps);
-    hubbub_parser_destroy(ps);
-    NV_pu.ps = 0;
-    if (NV_pu.poda && NV_pu.css_lista)
-        nv_poda_layout();   /* ultimo lote cerrado, si la pila quedo en la raiz */
-    /* titulo */
-    {
-        int i = 0;
-        while (NV_pu.titulo[i] && i < NV_MAXTITULO - 1) {
-            NV_titulo[i] = NV_pu.titulo[i];
-            i++;
-        }
-        NV_titulo[i] = 0;
-    }
-    /* CSS del <style> + <link rel=stylesheet> (si falla,
-       sigue sin estilos). En poda ya se hizo al empezar el body. */
-    if (!NV_pu.css_lista) {
-        nv_sel_init();
-        NV_nlink = 0;
-        nv_css_links((dom_node *)doc, 0);
-        nv_head_prep((dom_node *)doc, 0);
-        nv_css_ini(NV_pu.nestilo ? NV_pu.estilo : 0,
-                   NV_pu.nestilo);
-        /* presupuesto de imagenes desde el inicio del layout */
-        NV_img_t0 = (unsigned)u_ticks();
-        NV_img_agotado = 0;
-    }
-    /* vuelca el arbol a filas de texto */
-    nv_recorre((dom_node *)doc, 0);
-    /* cierra la linea en curso */
-    if (NV_nfilas < NV_MAXFILAS) {
-        NV_filas[NV_nfilas].len =
-            NV_ntxt - NV_filas[NV_nfilas].ini;
-        if (NV_filas[NV_nfilas].len == 0 &&
-            NV_filas[NV_nfilas].estilo == 0)
-            NV_filas[NV_nfilas].estilo = 1;
-        NV_nfilas++;
-    }
-    /* v2.4.3-browser: y acumulada de las filas (alturas variables). */
-    {
-        int i;
-        for (i = 0; i < NV_nfilas; i++) {
-            int a = NV_filas[i].alto;
-            if (a < 1) a = 1;
-            NV_fy[i + 1] = NV_fy[i] + a;
-        }
-    }
-    /* v2.4.3-browser: liberar libcss_node_data de cada nodo. Sin esto
-       se fuga por pagina y el heap de 1.8M se agota en 2-3 paginas
-       grandes (malloc NULL -> punteros basura en libdom/libcss). */
-    if (NV_css_ok && NV_ntab > 0) {
-        int i;
-        for (i = 0; i < NV_ntab; i++) {
-            if (NV_tabla[i].dato)
-                css_libcss_node_data_handler(&NV_sel,
-                    CSS_NODE_DELETED, 0, NV_tabla[i].nodo, 0,
-                    NV_tabla[i].dato);
-            NV_tabla[i].dato = 0;
-            NV_tabla[i].nodo = 0;
-        }
-        NV_ntab = 0;
-    }
-    dom_node_unref(doc);
-    return r == HUBBUB_OK ? 0 : -3;
+    return nv_doc_cierre(ps, r);
 }
 
 /* v2.7: si el cuerpo no parece HTML (texto plano, JSON, errores
@@ -4184,6 +4182,192 @@ static void nv_num(int v) {
     }
 }
 
+/* v2.5: carga en streaming (red -> hubbub por trozos, sin buffer del
+   cuerpo): paginas de cualquier tamano (objetivo >=10MB). Antes de
+   crear el parser se acumula el preambulo (hasta 4K) para detectar
+   charset igual que nv_procesa y para olisquear si es HTML (si el
+   primer byte util no es '<', se aborta y nv_cargar reintenta por la
+   ruta buffered, que envuelve texto plano en <pre>). La poda del DOM
+   se activa al superar 256K (mismo umbral que la ruta buffered) y el
+   layout entre trozos pide CSS/imagenes anidando fetches (nsfetch
+   guarda/restaura el contexto TLS exterior en https). Devuelve como
+   nv_cargar, o NV_FBK si toca la ruta buffered (texto plano o
+   Content-Type no-HTML). */
+#define NV_FBK (-1000)
+#define NV_PRE_MAX 4096
+#define NV_PODA_UMBRAL 262144
+typedef struct {
+    hubbub_parser *ps;
+    hubbub_error r;
+    int iniciado;    /* parser creado */
+    int plain;       /* no parece HTML: abortar a buffered */
+    int perr;        /* 1 parseo, 2 sin documento/parser */
+    int npre;        /* bytes en el preambulo */
+    int total;       /* bytes de cuerpo recibidos */
+} nv_stream_t;
+static unsigned char NV_pre[NV_PRE_MAX];
+
+static int nv_stream_ini(nv_stream_t *e) {
+    dom_document *doc = 0;
+    hubbub_parser_optparams prm;
+    hubbub_error r;
+    nv_reset_doc();
+    if (dom_implementation_create_document(
+            DOM_IMPLEMENTATION_HTML, NULL, NULL, NULL, NULL, NULL,
+            &doc) != DOM_NO_ERR || !doc) {
+        e->perr = 2;
+        return 1;
+    }
+    {
+        int i;
+        uint8_t *b = (uint8_t *)&NV_pu;
+        for (i = 0; i < (int)sizeof(NV_pu); i++) b[i] = 0;
+    }
+    NV_pu.doc = doc;
+    NV_pu.poda = 1;   /* desde el inicio: el handler fija raiz/css_pend
+                         al ver <html>/<body>; el layout podado entre
+                         trozos solo se activa al superar 256K (como
+                         en la ruta buffered). */
+    NV_pu.npila = 0;
+    NV_pu.salta = -1;
+    NV_pu.estilo[0] = 0;
+    NV_pu.nestilo = 0;
+    NV_pu.titulo[0] = 0;
+    NV_pu.ntitulo = 0;
+    nv_empuja(&NV_pu, (dom_node *)doc, T_OTRO);
+    {
+        const char *enc = nv_detecta_enc(NV_pre, e->npre);
+        r = hubbub_parser_create(enc, enc != 0, &e->ps);
+    }
+    if (r != HUBBUB_OK || !e->ps) {
+        dom_node_unref(doc);
+        NV_pu.doc = 0;
+        e->ps = 0;
+        e->perr = 2;
+        return 1;
+    }
+    NV_pu.ps = e->ps;
+    e->iniciado = 1;
+    prm.token_handler.handler = nv_tok;
+    prm.token_handler.pw = &NV_pu;
+    r = hubbub_parser_setopt(e->ps, HUBBUB_PARSER_TOKEN_HANDLER,
+                             &prm);
+    if (r == HUBBUB_OK) {
+        prm.error_handler.handler = nv_hubbub_err;
+        prm.error_handler.pw = &NV_pu;
+        r = hubbub_parser_setopt(e->ps, HUBBUB_PARSER_ERROR_HANDLER,
+                                 &prm);
+    }
+    e->r = r;
+    if (r == HUBBUB_OK && e->npre > 0)
+        e->r = hubbub_parser_parse_chunk(e->ps, NV_pre,
+                                         (size_t)e->npre);
+    if (e->r != HUBBUB_OK)
+        e->perr = 1;
+    return e->r != HUBBUB_OK;
+}
+
+static int nv_rx_stream(const unsigned char *d, int n, void *pw) {
+    nv_stream_t *e = (nv_stream_t *)pw;
+    int off = 0;
+    if (!e || n < 0 || (!d && n > 0)) return 1;
+    e->total += n;
+    while (off < n) {
+        if (!e->iniciado) {
+            int esp = NV_PRE_MAX - e->npre;
+            int tom = n - off, i, sig = -1;
+            if (tom > esp) tom = esp;
+            for (i = 0; i < tom; i++) NV_pre[e->npre + i] = d[off + i];
+            e->npre += tom;
+            off += tom;
+            i = 0;
+            if (e->npre >= 3 && NV_pre[0] == 0xEF &&
+                NV_pre[1] == 0xBB && NV_pre[2] == 0xBF)
+                i = 3;   /* BOM UTF-8 fuera */
+            while (i < e->npre && (NV_pre[i] == ' ' ||
+                   NV_pre[i] == '\t' || NV_pre[i] == '\r' ||
+                   NV_pre[i] == '\n'))
+                i++;
+            if (i < e->npre) sig = NV_pre[i];
+            if (sig >= 0 && sig != '<') {
+                e->plain = 1;
+                return 1;
+            }
+            if (e->npre >= NV_PRE_MAX && nv_stream_ini(e))
+                return 1;
+            continue;
+        }
+        e->r = hubbub_parser_parse_chunk(e->ps, d + off,
+                                         (size_t)(n - off));
+        off = n;
+        if (e->r != HUBBUB_OK) {
+            e->perr = 1;
+            return 1;
+        }
+        if (e->total > NV_PODA_UMBRAL) {
+            if (NV_pu.css_pend && !NV_pu.css_lista)
+                nv_poda_css_init();
+            if (NV_pu.podar && NV_pu.css_lista)
+                nv_poda_layout();
+        }
+    }
+    return 0;
+}
+
+static void nv_base_de(const char *u) {
+    int i = 0;
+    while (u[i] && u[i] != '#' && i < NV_MAXURL) {
+        NV_base[i] = u[i];
+        i++;
+    }
+    NV_base[i] = 0;
+}
+
+static int nv_cargar_stream(const char *f) {
+    nv_stream_t e;
+    char final[NV_MAXURL + 1];
+    int cod = 0, det = 0, erc, rc, i;
+    uint8_t *b = (uint8_t *)&e;
+    for (i = 0; i < (int)sizeof(e); i++) b[i] = 0;
+    e.r = HUBBUB_OK;
+    final[0] = 0;
+    /* base provisional (la pedida) para las relativas del layout
+       entre trozos; al acabar se corrige con la final. */
+    nv_base_de(f);
+    erc = nsfetch_get_stream(f, nv_rx_stream, &e, &cod, &det,
+                             final, (int)sizeof(final));
+    NV_ult_det = det;
+    if (e.plain || erc == NSFETCH_E_TIPO)
+        return NV_FBK;
+    if (erc == NSFETCH_E_HTTP) {
+        NV_ult_cod = cod;
+        NV_ult_tam = e.total;
+        return -20;
+    }
+    if (erc != NSFETCH_OK && !e.iniciado && !e.perr) {
+        NV_ult_cod = cod;
+        NV_ult_tam = e.total;
+        return -10 - erc;
+    }
+    if (e.perr == 2) {
+        NV_ult_cod = cod;
+        NV_ult_tam = e.total;
+        return -2;
+    }
+    if (!e.iniciado && nv_stream_ini(&e)) {
+        NV_ult_cod = cod;
+        NV_ult_tam = e.total;
+        return -2;
+    }
+    if (final[0])
+        nv_base_de(final);
+    NV_ult_cod = cod ? cod : 200;
+    NV_ult_tam = e.total;
+    rc = nv_doc_cierre(e.ps, e.r);
+    nv_css_fin();
+    return rc;
+}
+
 /* carga fuente y procesa; deja filas listas. rc: 0 ok */
 static int nv_cargar(const char *f) {
     const unsigned char *pg = 0;
@@ -4202,7 +4386,12 @@ static int nv_cargar(const char *f) {
     }
     if (nv_es_url(f)) {
         nsfetch_res_t r;
-        int e = nsfetch_get_ck(f, &r);
+        int e, src;
+        /* v2.5: primero en streaming (sin tope de 512K); si no es
+           HTML (texto plano / Content-Type ajeno) cae a buffered. */
+        src = nv_cargar_stream(f);
+        if (src != NV_FBK) return src;
+        e = nsfetch_get_ck(f, &r);
         NV_ult_det = r.detalle;
         if (e != NSFETCH_OK) return -10 - e;
         NV_ult_cod = r.codigo;
@@ -4384,10 +4573,15 @@ static int nv_modo_p(const char *resto) {
         nv_ok(nv_contiene("Men\xc3\xba") &&
               nv_contiene("\xc3\xb1" "and" "\xc3\xba"),
               "acentos-utf8");
-        /* v2.4.3-browser: pagina >512K carga truncada, no ERR tam */
+        /* v2.5: pagina >512K por streaming (entera, sin truncar) */
         nv_ok(nv_pagina("http://10.0.2.2:18080/enorme") == 0,
               "enorme-carga");
         nv_ok(nv_contiene("PrincipioEnorme"), "enorme-texto");
+        /* v2.5: ~10MB en streaming: carga y llega el cuerpo entero */
+        nv_ok(nv_pagina("http://10.0.2.2:18080/diezmega") == 0,
+              "diez-carga");
+        nv_ok(nv_contiene("PrincipioDiez"), "diez-texto");
+        nv_ok(NV_ult_tam >= 10000000, "diez-tam");
         /* v2.8: galletas (/galleta fija dos, /eco-cookie las devuelve) */
         nv_navegar("http://10.0.2.2:18080/galleta", 1);
         nv_ok(NV_tiene, "galleta-carga");

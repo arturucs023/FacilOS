@@ -63,7 +63,8 @@ static int https_pide_x(const char *url, const char *metodo,
                         int npost, unsigned char *cuerpo, int cap,
                         unsigned espera,
                         u_http_res_t *h,
-                        unsigned *psuite, int *pdetalle) {
+                        unsigned *psuite, int *pdetalle,
+                        u_http_rx_cb cb, u_http_cab_cb cab_cb, void *pw) {
     u_http_url_t u;
     unsigned int ip;
     int id = -1, npet = 0, penv = 0, k = -100, cerrando = 0, trunc = 0;
@@ -76,7 +77,18 @@ static int https_pide_x(const char *url, const char *metodo,
     /* v2.4.3-browser: 128 B de entropia (64 se quedaba justo con
        ECDHE: BR_ERR_NO_RANDOM=8 en algun entorno). */
     static unsigned char sem[128];
-    if (!cuerpo || cap <= 0) return NSFETCH_E_URL;
+    /* v2.5 streaming: contextos guardados para anidar fetches (imagenes
+       del layout entre trozos) sin pisar el TLS exterior. */
+    static unsigned char *bk_sc = 0, *bk_xc = 0, *bk_io = 0;
+    if (cb && !bk_sc) {
+        bk_sc = (unsigned char *)u_malloc(
+            (int)sizeof(br_ssl_client_context));
+        bk_xc = (unsigned char *)u_malloc(
+            (int)sizeof(br_x509_minimal_context));
+        bk_io = (unsigned char *)u_malloc((int)sizeof(iobuf));
+        if (!bk_sc || !bk_xc || !bk_io) bk_sc = 0;
+    }
+    if ((!cuerpo && !cb) || (cap <= 0 && !cb)) return NSFETCH_E_URL;
     if (!espera) espera = 30000u;
     es_post = metodo && metodo[0] == 'P' && metodo[1] == 'O' &&
               metodo[2] == 'S' && metodo[3] == 'T' &&
@@ -345,6 +357,9 @@ static int https_pide_x(const char *url, const char *metodo,
         br_ssl_client_reset(&sc, u.host, 0);
     }
     u_http_res_inicia(h);
+    h->cuerpo_cb = cb;
+    h->cab_cb = cab_cb;
+    h->cuerpo_pw = pw;
     /* v2.4.3-browser: espera en ms -> ticks (ahora() es 100 Hz).
        Antes fin=t0+espera convertia 6 s en 60 s y una imagen lenta
        bloqueaba el layout un minuto. */
@@ -462,7 +477,7 @@ static int https_pide_x(const char *url, const char *metodo,
                 u_dormir(50);
                 continue;
             }
-            if (nb + n > cap) {
+            if (!cb && nb + n > cap) {
                 /* v2.4.3-browser: pagina mayor que el bufer: se
                    alimenta solo hasta cap y se corta limpio (el
                    HTML truncado se parsea igual), en vez de abortar
@@ -479,14 +494,27 @@ static int https_pide_x(const char *url, const char *metodo,
                 id = -1;
                 break;
             }
+            if (cb && bk_sc) {
+                u_memcpy(bk_sc, &sc, (int)sizeof(sc));
+                u_memcpy(bk_xc, &xc, (int)sizeof(xc));
+                u_memcpy(bk_io, iobuf, (int)sizeof(iobuf));
+            }
             rc = u_http_res_datos(h, b, n, cuerpo,
                                   cap, &nb);
+            if (cb && bk_sc) {
+                u_memcpy(&sc, bk_sc, (int)sizeof(sc));
+                u_memcpy(&xc, bk_xc, (int)sizeof(xc));
+                u_memcpy(iobuf, bk_io, (int)sizeof(iobuf));
+            }
             if (rc < 0) {
                 u_tcp_abortar(id);
                 id = -1;
                 *pdetalle = h->err;
                 return NSFETCH_E_RED;
             }
+            /* v2.5 streaming: plazo por inactividad (ver ulib). */
+            if (cb)
+                fin = ahora() + espera / 10u + 1u;
             br_ssl_engine_recvapp_ack(&sc.eng, (size_t)n);
             if (rc > 0 || h->estado == U_HTTP_ST_OK) {
                 k = BR_ERR_OK;
@@ -521,8 +549,9 @@ static int https_pide_x(const char *url, const char *metodo,
             return NSFETCH_E_RED;
         }
     }
-    cuerpo[h->cuerpo_n < cap ? h->cuerpo_n
-                             : cap] = 0;
+    if (!cb)
+        cuerpo[h->cuerpo_n < cap ? h->cuerpo_n
+                                 : cap] = 0;
     return NSFETCH_OK;
 }
 
@@ -601,7 +630,8 @@ int nsfetch_get(const char *url, nsfetch_res_t *r) {
             int det = 0, rc;
             unsigned su = 0;
             rc = https_pide_x(cur, "GET", 0, 0, 0, HCUERPO,
-                                U_HTTP_MAX_CPO, 30000u, &h, &su, &det);
+                                U_HTTP_MAX_CPO, 30000u, &h, &su, &det,
+                                0, 0, 0);
             if (rc != NSFETCH_OK) {
                 r->detalle = det;
                 return rc;
@@ -689,7 +719,8 @@ int nsfetch_get_ck_to(const char *url, nsfetch_res_t *r, unsigned espera) {
             int det = 0, rc;
             unsigned su = 0;
             rc = https_pide_x(cur, "GET", extra, 0, 0, HCUERPO,
-                              U_HTTP_MAX_CPO, t_tls, &h, &su, &det);
+                              U_HTTP_MAX_CPO, t_tls, &h, &su, &det,
+                              0, 0, 0);
             if (rc != NSFETCH_OK) {
                 r->detalle = det;
                 return rc;
@@ -811,7 +842,7 @@ int nsfetch_trae_x(const char *url, const char *metodo, const char *extra,
         unsigned su = 0;
         int det = 0, rc;
         rc = https_pide_x(url, metodo, extra, post, npost, cuerpo,
-                          cap, espera, r, &su, &det);
+                          cap, espera, r, &su, &det, 0, 0, 0);
         if (psuite) *psuite = su;
         if (pdetalle) *pdetalle = det;
         if (rc == NSFETCH_OK) return 0;
@@ -819,5 +850,142 @@ int nsfetch_trae_x(const char *url, const char *metodo, const char *extra,
         if (rc == NSFETCH_E_DNS) return -4;
         if (rc == NSFETCH_E_CUERPO) return -8;
         return -5;
+    }
+}
+
+/* v2.5: GET en streaming (sin acumular el cuerpo). Ver nsfetch.h. */
+typedef struct {
+    nsfetch_rx_cb cb;
+    void *pw;
+    int codigo;
+    int abort;   /* 1 redireccion, 2 http-error, 3 tipo, 4 cb usuario */
+} nsfs_ctx;
+
+static int nsfs_cab(u_http_res_t *r, void *pw) {
+    nsfs_ctx *c = (nsfs_ctx *)pw;
+    char ct[128];
+    c->codigo = r->codigo;
+    if (r->codigo == 301 || r->codigo == 302 || r->codigo == 303 ||
+        r->codigo == 307 || r->codigo == 308) {
+        c->abort = 1;
+        return 1;
+    }
+    if (r->codigo < 200 || r->codigo > 299) {
+        c->abort = 2;
+        return 1;
+    }
+    if (u_http_cabecera(r, "content-type", ct, (int)sizeof(ct)) >= 0) {
+        int i, j, ok = 0;
+        for (i = 0; ct[i] && !ok; i++) {
+            const char *w = "html";
+            for (j = 0; w[j]; j++) {
+                char a = ct[i + j];
+                if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+                if (a != w[j]) break;
+            }
+            if (!w[j]) ok = 1;
+        }
+        if (!ok) {
+            c->abort = 3;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int nsfs_rx(const unsigned char *d, int n, void *pw) {
+    nsfs_ctx *c = (nsfs_ctx *)pw;
+    if (c->cb(d, n, c->pw)) {
+        c->abort = 4;
+        return 1;
+    }
+    return 0;
+}
+
+int nsfetch_get_stream(const char *url, nsfetch_rx_cb cb, void *pw,
+                       int *pcodigo, int *pdetalle,
+                       char *final, int capfinal) {
+    char cur[U_HTTP_MAX_URL + 1];
+    int redir = 0, i = 0;
+    if (!url || !cb) return NSFETCH_E_URL;
+    if (pcodigo) *pcodigo = 0;
+    if (pdetalle) *pdetalle = 0;
+    while (url[i] && i < U_HTTP_MAX_URL) {
+        cur[i] = url[i];
+        i++;
+    }
+    cur[i] = 0;
+    if (!cur[0] || i >= U_HTTP_MAX_URL) return NSFETCH_E_URL;
+    for (;;) {
+        u_http_url_t u;
+        u_http_res_t h;
+        char host[256], ck[512];
+        const char *extra = 0;
+        nsfs_ctx ctx;
+        int rc, det = 0;
+        if (u_http_url(cur, &u)) return NSFETCH_E_URL;
+        if (u.esquema != 0 && u.esquema != 1) return NSFETCH_E_URL;
+        ck_host(cur, host, (int)sizeof(host));
+        if (u_http_galleta_cab(host, ck, (int)sizeof(ck)) > 0)
+            extra = ck;
+        u_http_res_inicia(&h);
+        ctx.cb = cb;
+        ctx.pw = pw;
+        ctx.codigo = 0;
+        ctx.abort = 0;
+        if (u.esquema == 0) {
+            rc = u_http_trae_stream(cur, "GET", extra, 0, 0, &h,
+                                    nsfs_rx, nsfs_cab, &ctx, 120000u);
+            det = rc < 0 ? -rc : 0;
+        } else {
+            unsigned su = 0;
+            rc = https_pide_x(cur, "GET", extra, 0, 0, 0, 0, 120000u,
+                              &h, &su, &det, nsfs_rx, nsfs_cab, &ctx);
+            if (rc == NSFETCH_OK) rc = 0;
+            else if (ctx.abort) rc = -9;
+        }
+        ck_guarda(host, &h);
+        if (rc == 0) {
+            if (pcodigo) *pcodigo = h.codigo;
+            if (final && capfinal > 0) {
+                int q = 0;
+                while (cur[q] && q + 1 < capfinal) {
+                    final[q] = cur[q];
+                    q++;
+                }
+                final[q] = 0;
+            }
+            return NSFETCH_OK;
+        }
+        if (rc == -9) {
+            if (ctx.abort == 1) {
+                char loc[U_HTTP_MAX_URL + 1], nxt[U_HTTP_MAX_URL + 1];
+                int q;
+                if (++redir > 3) return NSFETCH_E_REDIR;
+                if (u_http_cabecera(&h, "Location", loc,
+                                    (int)sizeof(loc)) < 0)
+                    return NSFETCH_E_REDIR;
+                if (u_html_resuelve_url(cur, loc, nxt))
+                    return NSFETCH_E_URL;
+                for (q = 0; nxt[q] && q < U_HTTP_MAX_URL; q++)
+                    cur[q] = nxt[q];
+                cur[q] = 0;
+                continue;
+            }
+            if (ctx.abort == 2) {
+                if (pcodigo) *pcodigo = ctx.codigo;
+                return NSFETCH_E_HTTP;
+            }
+            if (ctx.abort == 3) return NSFETCH_E_TIPO;
+            if (pdetalle) *pdetalle = det ? det : 9;
+            return NSFETCH_E_RED;
+        }
+        if (pdetalle) *pdetalle = det;
+        if (u.esquema == 0) {
+            if (rc == -2 || rc == -1) return NSFETCH_E_URL;
+            if (rc == -3 || rc == -4) return NSFETCH_E_DNS;
+            return NSFETCH_E_RED;
+        }
+        return rc;
     }
 }

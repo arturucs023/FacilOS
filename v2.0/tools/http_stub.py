@@ -726,10 +726,22 @@ def atiende(cn):
                               ("Content-Length", str(len(body)))],
                              body))
         elif path == "/enorme":
-            # >512K (tope de cuerpo): debe cargar truncada, no error
+            # >512K: con streaming (v2.5) se parsea entero, sin truncar
             body = ("<html><head><title>Enorme</title></head>"
                     "<body><p>PrincipioEnorme</p>" +
                     "<p>relleno x</p>\n" * 50000 +
+                    "</body></html>").encode("latin1")
+            cn.sendall(resp(200, "OK",
+                             [("Content-Type", "text/html"),
+                              ("Content-Length", str(len(body)))],
+                             body))
+        elif path == "/diezmega":
+            # v2.5: ~10.5MB en streaming (DOM podado, sin buffer entero).
+            # Nodos grandes (188 B) para que el coste sea la red/stream,
+            # no 600k elementos de parser.
+            body = ("<html><head><title>Diez</title></head>"
+                    "<body><p>PrincipioDiez</p>" +
+                    ("<p>" + "x" * 180 + "</p>\n") * 56000 +
                     "</body></html>").encode("latin1")
             cn.sendall(resp(200, "OK",
                              [("Content-Type", "text/html"),

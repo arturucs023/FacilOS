@@ -11,7 +11,7 @@ Con --stub levanta http_stub.py para los viva de t_fb.
 import os, re, subprocess, sys, time, pathlib
 
 BASE = pathlib.Path(__file__).parent.parent
-ISO = str(BASE / "build" / "iso" / "FacilOS-v2.4.3.iso")
+ISO = str(BASE / "build" / "iso" / "FacilOS-v2.5.iso")
 SER = "C:/Temp/ser_bateria.log"
 PORT = "5130"
 TESTS = []
