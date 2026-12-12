@@ -30,7 +30,7 @@ TOOLS = BASE / "tools"
 STATE = BASE / "build" / ".ftest_state.json"
 LOGS = BASE / "build" / "logs"
 FULL_SUITE = ["t1_lib", "tutf8", "mem32", "t_cpp", "t_fb", "t_tls", "t_f32", "t_ns", "t_fetch", "t_font", "netsurf -p"]
-TIMEOUT = {"t_fb": 150.0, "t_red": 150.0}
+TIMEOUT = {"t_fb": 150.0, "t_red": 150.0, "netsurf -p": 240.0}
 DFLT_TO = 60.0
 # fichero -> patron de tests afectados ("*" = todos). Lo no listado
 # con impacto en binario exige FULL (conservador).

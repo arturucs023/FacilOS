@@ -141,6 +141,8 @@ static int https_pide_x(const char *url, const char *metodo,
         *pdetalle = 903;
         return NSFETCH_E_RED;
     }
+    /* v2.4.3-browser: plazo desde la conexion establecida (el SYN del
+       kernel puede tardar ~10 s bajo carga y no debe comerselo). */
     {
         /* Misma forma que u_http_pide_x (GET/POST, Host con puerto
            no estandar, Connection: close, UA, Accept, Content-Length
@@ -346,7 +348,7 @@ static int https_pide_x(const char *url, const char *metodo,
     /* v2.4.3-browser: espera en ms -> ticks (ahora() es 100 Hz).
        Antes fin=t0+espera convertia 6 s en 60 s y una imagen lenta
        bloqueaba el layout un minuto. */
-    fin = t0 + espera / 10u + 1u;
+    fin = ahora() + espera / 10u + 1u;
     for (;;) {
         unsigned st;
         if ((int)(ahora() - fin) >= 0) {

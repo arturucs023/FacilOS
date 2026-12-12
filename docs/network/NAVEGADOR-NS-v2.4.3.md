@@ -35,8 +35,8 @@ Sin JavaScript. Todo lo de red/cifrado es la pila propia de FacilOS
   titulares ya no ocupan lo mismo que el parrafo.
 - **Imagenes**: BMP/GIF (libnsbmp/nsgif) y PNG/JPEG baseline con
   decodificador propio entero; max 8 por pagina y **presupuesto de
-  9 s por pagina** con 6 s por imagen (si un CDN tarda, el texto ya
-  esta puesto y se omite el resto). Fuentes: `src`, `data-src`,
+  20 s por pagina** con 12 s por imagen y un reintento si la conexion
+  falla (si un CDN tarda, el texto ya esta puesto y se omite el resto). Fuentes: `src`, `data-src`,
   `data-lazy-src` o primer candidato de `srcset`. **JPEG progresivo
   (SOF2) no soportado**: esas fotos salen como texto alt.
 - **HTTPS**: BearSSL TLS 1.2 con SNI y 42 raices reales + CA de test.
@@ -53,10 +53,12 @@ Sin JavaScript. Todo lo de red/cifrado es la pila propia de FacilOS
   y <= 3072 filas (se trunca, no se rompe); <= 128 enlaces y <= 8
   imagenes por pagina.
 - **Poda del DOM** en documentos >256K: se parsea por trozos y, entre
-  trozos, cada hijo cerrado de body/html se maqueta y se libera
-  (con su `libcss_node_data`), para que el DOM no acumule el
-  documento entero. El CSS se fija al empezar el body (`<style>`/
-  `<link>` tardios ya no aplican en ese modo).
+  trozos, cada subárbol cerrado hasta profundidad raíz+3 se maqueta
+  desde su padre y se descolga+libera (con su `libcss_node_data`,
+  cuyos huecos se reutilizan), para que el DOM no acumule el
+  documento entero aunque haya envolturas `<div>` profundas. El CSS
+  se fija al empezar el body (`<style>`/`<link>` tardios ya no
+  aplican en ese modo).
 - Sin descargas (un enlace a PDF/ZIP se intenta como HTML).
 - `@media` se evalua con 640x460 fijos; charset se detecta por el
   parser (UTF-8 en la practica).

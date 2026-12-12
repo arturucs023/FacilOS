@@ -28,7 +28,7 @@ int nsfetch_get(const char *url, nsfetch_res_t *r);
 int nsfetch_get_ck(const char *url, nsfetch_res_t *r);
 
 /* v2.4.3-browser: igual que nsfetch_get_ck con espera maxima en ms
-   (0 = 10 s http / 30 s https). Para imagenes: 6000 ms. */
+   (0 = 10 s http / 30 s https). Para imagenes: 12000 ms. */
 int nsfetch_get_ck_to(const char *url, nsfetch_res_t *r,
                       unsigned espera);
 

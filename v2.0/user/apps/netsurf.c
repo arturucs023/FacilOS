@@ -181,6 +181,7 @@ typedef struct {
     int poda;
     int css_pend, css_lista;
     dom_node *podar;
+    dom_node *podar_padre;
     dom_node *raiz;
     dom_node *cabeza;
     int fg0c, bg0c, al0c, px0c, bgexp0c;
@@ -275,9 +276,11 @@ static hubbub_error nv_tok(const hubbub_token *tk, void *pw) {
             }
             return HUBBUB_OK;
         }
-        /* v2.4.3-browser (poda): si este cierre cierra un hijo
-           directo de la raiz (body o html), marcarlo para maquetar y
-           liberar entre trozos (fuera de este callback). */
+        /* v2.4.3-browser (poda): si este cierre cierra un elemento a
+           profundidad raiz+1..raiz+3, marcarlo (y a su padre) para
+           maquetar+liberar entre trozos (fuera de este callback).
+           Generaliza a envolturas <div> profundas: al cerrar un
+           nieto/bisnieto se poda su padre entero. */
         if (e->poda && e->css_lista && !e->podar) {
             int ri = -1, k2, kk;
             for (k2 = e->npila - 1; k2 >= 0; k2--)
@@ -289,8 +292,10 @@ static hubbub_error nv_tok(const hubbub_token *tk, void *pw) {
                 kk = -1;
                 for (k2 = e->npila - 1; k2 >= 0; k2--)
                     if (e->tags[k2] == id) { kk = k2; break; }
-                if (kk >= ri)
-                    e->podar = e->pila[ri + 1];
+                if (kk > ri && kk <= ri + 3) {
+                    e->podar = e->pila[kk];
+                    e->podar_padre = e->pila[kk - 1];
+                }
             }
         }
         nv_cierra_hasta(e, id);
@@ -451,8 +456,10 @@ static hubbub_error nv_tok(const hubbub_token *tk, void *pw) {
                            u_strcmp(nb, "base"))
                     e->css_pend = 1;   /* body implicito (sin <body>) */
                 if (e->css_lista && padre == e->raiz &&
-                    tk->data.tag.self_closing)
+                    tk->data.tag.self_closing) {
                     e->podar = (dom_node *)el;
+                    e->podar_padre = padre;
+                }
             }
         }
         dom_node_unref((dom_node *)el);
@@ -1953,7 +1960,7 @@ static void nv_imagen(dom_node *h) {
                          u_strlen(alt), 0);
         return;
     }
-    if (NV_img_t0 && (unsigned)u_ticks() - NV_img_t0 > 900u)
+    if (NV_img_t0 && (unsigned)u_ticks() - NV_img_t0 > 2000u)
         NV_img_agotado = 1;
     if (NV_img_agotado || NV_nimg >= NV_MAXIMG) {
         if (!nv_atributo(h, "alt", alt, (int)sizeof(alt)) &&
@@ -1964,7 +1971,25 @@ static void nv_imagen(dom_node *h) {
     }
     if (!nv_resuelve(src, NV_tmpurl) && nv_es_url(NV_tmpurl)) {
         nsfetch_res_t r;
-        if (nsfetch_get_ck_to(NV_tmpurl, &r, 6000u) == NSFETCH_OK &&
+        int ef = NSFETCH_E_RED, intento;
+        /* v2.4.3-browser: hasta 3 intentos con pausa (bajo carga del
+           host el SYN puede expirar antes de que el servidor acepte;
+           el presupuesto de pagina se chequea antes de cada imagen). */
+        for (intento = 0; intento < 3; intento++) {
+            ef = nsfetch_get_ck_to(NV_tmpurl, &r, 12000u);
+            if (ef == NSFETCH_OK) break;
+            u_print("IMGFETCH ef=");
+            u_print_num(ef);
+            u_print(" cod=");
+            u_print_num(r.codigo);
+            u_print(" det=");
+            u_print_num(r.detalle);
+            u_print(" url=");
+            u_print(NV_tmpurl);
+            u_print("\n");
+            u_dormir(500);
+        }
+        if (ef == NSFETCH_OK &&
             r.codigo == 200 && r.tam > 0) {
             int w = 0, hh = 0;
             unsigned char *rgb = 0;
@@ -1990,6 +2015,9 @@ static void nv_imagen(dom_node *h) {
                 }
                 return;
             }
+            u_print("IMGDEC tam=");
+            u_print_num(r.tam);
+            u_print("\n");
         }
     }
     if (!nv_atributo(h, "alt", alt, (int)sizeof(alt)) && alt[0])
@@ -2150,8 +2178,10 @@ static void nv_estilo_nodo(dom_node *n) {
             p.color_pw = 0;
             p.font = 0;
             p.font_pw = 0;
-            if (css_stylesheet_create(&p, &hoja) == CSS_OK &&
-                hoja) {
+            css_error ec = css_stylesheet_create(&p, &hoja);
+            if (ec != CSS_OK || !hoja)
+                u_print("INLFAIL create\n");
+            if (ec == CSS_OK && hoja) {
                 css_error e = css_stylesheet_append_data(
                     hoja, (const uint8_t *)st,
                     (size_t)u_strlen(st));
@@ -3773,21 +3803,32 @@ static const char *nv_detecta_enc(const unsigned char *pg, int n) {
      descolga+libera, para que el DOM no acumule todo el documento.
    En documentos pequenos no se usa (ruta de siempre). */
 static void nv_poda_datos(dom_node *n) {
-    dom_node *h = 0;
     int i;
-    if (!n) return;
-    if (dom_node_get_first_child(n, &h) != DOM_NO_ERR) h = 0;
-    while (h) {
-        dom_node *s = 0;
-        nv_poda_datos(h);
-        if (dom_node_get_next_sibling(h, &s) != DOM_NO_ERR) s = 0;
-        dom_node_unref(h);
-        h = s;
-    }
+    if (!n || !NV_css_ok) return;
+    /* Una pasada sobre la tabla (<=512) con chequeo de ancestro por
+       entrada: O(tabla x profundidad), no O(nodos x tabla). */
     for (i = 0; i < NV_ntab; i++) {
-        if (NV_tabla[i].nodo == (void *)n && NV_tabla[i].dato) {
+        dom_node *x, *h = 0;
+        int dentro = 0;
+        if (!NV_tabla[i].dato) continue;
+        x = (dom_node *)NV_tabla[i].nodo;
+        while (x && x != n) {
+            if (dom_node_get_parent_node(x, &h) != DOM_NO_ERR || !h) {
+                x = 0;
+                break;
+            }
+            if (x != (dom_node *)NV_tabla[i].nodo)
+                dom_node_unref(x);
+            x = h;
+            h = 0;
+        }
+        if (x == n) dentro = 1;
+        if (x && x != (dom_node *)NV_tabla[i].nodo)
+            dom_node_unref(x);
+        if (dentro) {
             css_libcss_node_data_handler(&NV_sel,
-                CSS_NODE_DELETED, 0, n, 0, NV_tabla[i].dato);
+                CSS_NODE_DELETED, 0, NV_tabla[i].nodo, 0,
+                NV_tabla[i].dato);
             NV_tabla[i].dato = 0;
             NV_tabla[i].nodo = 0;
         }
@@ -3818,12 +3859,15 @@ static void nv_poda_css_init(void) {
 }
 
 static void nv_poda_layout(void) {
-    dom_node *raiz = NV_pu.raiz, *h = 0;
-    if (!raiz || !NV_pu.podar) return;
-    /* Solo con la pila en la raiz: si hay un hijo abierto, descolgar
-       liberaria el nodo que el parser sigue usando. Se reintenta
-       entre trozos mas tarde (o lo maqueta el recorrido final). */
-    if (nv_cima(&NV_pu) != raiz) return;
+    dom_node *parent = NV_pu.podar_padre, *h = 0;
+    int i, idx_par = -1;
+    if (!NV_pu.podar || !parent) return;
+    /* Solo si no hay un hijo del padre abierto en la pila: descolgar
+       liberaria el nodo que el parser sigue usando. Si el padre ya
+       no esta en la pila, todos sus hijos estan cerrados. */
+    for (i = 0; i < NV_pu.npila; i++)
+        if (NV_pu.pila[i] == parent) { idx_par = i; break; }
+    if (idx_par >= 0 && NV_pu.npila - 1 > idx_par) return;
     NV_fg = NV_pu.fg0c;
     NV_bg = NV_pu.bg0c;
     NV_al = NV_pu.al0c;
@@ -3831,22 +3875,28 @@ static void nv_poda_layout(void) {
     NV_bgexp = NV_pu.bgexp0c;
     NV_sub = 0;
     NV_b = 0;
-    nv_recorre(raiz, 0);
-    if (dom_node_get_first_child(raiz, &h) != DOM_NO_ERR) h = 0;
+    /* todos los hijos actuales del padre estan cerrados: se maquetan
+       en orden (con sus ancestros aun colgando: cascada correcta).
+       Si las filas ya estan llenas el contenido sobrante no se ve:
+       se libera directamente sin maquetar (paginas enormes). */
+    if (NV_nfilas < NV_MAXFILAS - 2)
+        nv_recorre(parent, 0);
+    if (dom_node_get_first_child(parent, &h) != DOM_NO_ERR) h = 0;
     while (h) {
         dom_node *s = 0, *viejo = 0;
         int es_cabeza = (h == NV_pu.cabeza);
         if (dom_node_get_next_sibling(h, &s) != DOM_NO_ERR) s = 0;
         if (!es_cabeza) {
             nv_poda_datos(h);
-            if (dom_node_remove_child(raiz, h, &viejo) == DOM_NO_ERR &&
-                viejo)
+            if (dom_node_remove_child(parent, h, &viejo) ==
+                    DOM_NO_ERR && viejo)
                 dom_node_unref(viejo);
         }
         dom_node_unref(h);
         h = s;
     }
     NV_pu.podar = 0;
+    NV_pu.podar_padre = 0;
 }
 
 /* procesa un documento completo; devuelve 0 ok */

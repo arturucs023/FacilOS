@@ -2545,6 +2545,10 @@ static int http_trae_x(const char *url, const char *metodo,
     if ((int)(http_ahora() - fin) >= 0) return -5;
     id = u_tcp_abrir(ip, u.puerto, 0);
     if (id <= 0) return -5;
+    /* v2.4.3-browser: el presupuesto de transferencia cuenta desde la
+       conexion establecida (el kernel puede tardar hasta ~10 s en el
+       SYN bajo carga; antes ese tiempo comia el plazo y abortaba). */
+    fin = http_ahora() + espera_ms / 10u;
     {
         int npet, env = 0;
         if (posteo)

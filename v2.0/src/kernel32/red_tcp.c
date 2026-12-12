@@ -14,7 +14,7 @@
 #define RTO0 50          /* 500 ms */
 #define RTO_MAX 400      /* 4 s */
 #define NREINT 4         /* reintentos (5 envios en total) */
-#define CONEX_ESP 1000   /* tope conectar (ticks): ~10 s */
+#define CONEX_ESP 2000   /* tope conectar (ticks): ~20 s (bajo carga del host el SYN puede tardar) */
 #define CIERRE_ESP 500   /* tope cierre (ticks): ~5 s */
 
 /* Direcciones del KAT (sinteticas; sin trafico al cable). */
