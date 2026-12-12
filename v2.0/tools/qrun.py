@@ -148,6 +148,14 @@ for c in CMDS:
             except Exception:
                 pass
             time.sleep(0.5)
+        if not ok:
+            # v2.5: tras un timeout, descartar lo ya escrito (si el
+            # "retorno:" llega tarde, no debe satisfacer el WAIT
+            # siguiente y desincronizar el resto de la sesion).
+            try:
+                _wcursor[0] = ser.stat().st_size
+            except Exception:
+                pass
         print("WAIT-%s %s %.0fs @%d" % ("OK" if ok else "TO", txt,
                                     time.time() - t0, _wcursor[0]),
               flush=True)

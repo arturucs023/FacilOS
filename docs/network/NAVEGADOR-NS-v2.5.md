@@ -87,14 +87,15 @@ tope) sino el DOM y el heap de usuario (~1,9 MB). Cambios:
   prueba manual en el navegador (en proceso fresco las fotos
   decodifican y se muestran).
 
-**Limitacion conocida (kernel, fase siguiente)**: en QEMU, tras
-decenas de descargas en rafaga (la bateria, o una pagina con muchas
-imagenes), el driver TCP/RX puede quedar mudo (las siguientes
-conexiones fallan sin llegar al servidor). Es churn del kernel
-(TCBs/RX bajo carga), no del navegador: en proceso fresco funciona.
-Endurecerlo (reciclado de TCBs ante muerte en espera de FIN,
-recuperacion del anillo RX) queda como trabajo de kernel aparte;
-mientras tanto, cerrar y reabrir el navegador recupera la red.
+**Churn TCP (mitigado)**: tras descargas grandes en ráfaga, el primer
+SYN de la conexión siguiente puede expirar en el driver (TOK lento
+bajo carga en QEMU) y tumbar la carga entera en cadena. Mitigación:
+`http_trae_x_cb` reintenta la apertura (4 intentos), como ya hacía
+HTTPS. Regresión dedicada: `t_churn` (120 fetches pequeños + 12
+descargas de foto de ~570 KB + recuperación, en el FULL). La causa
+raíz en el driver RTL8139 (TOK tardío que deja `tx_ocupado` obsoleto)
+queda como trabajo de kernel aparte si se quiere eliminar el
+transitorio en vez de absorberlo.
 
 ## Pendiente (orden)
 

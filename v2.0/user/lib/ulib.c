@@ -2551,7 +2551,7 @@ static int http_trae_x_cb(const char *url, const char *metodo,
                        u_http_rx_cb cb, u_http_cab_cb cab_cb, void *pw) {
     u_http_url_t u;
     unsigned int ip, fin;
-    int id, k, nbody = 0, posteo = 0, esget = 0;
+    int id, k, nbody = 0, posteo = 0, esget = 0, intento;
     if (!url || !r || (!cuerpo && !cb) || (capcuerpo < 1 && !cb))
         return -1;
     if (!metodo || (metodo[0] == 'G' && metodo[1] == 'E' &&
@@ -2599,7 +2599,23 @@ static int http_trae_x_cb(const char *url, const char *metodo,
     }
     r->ip = ip;
     if ((int)(http_ahora() - fin) >= 0) return -5;
-    id = u_tcp_abrir(ip, u.puerto, 0);
+    /* v2.5: reintentos de apertura (churn): tras descargas grandes el
+       primer SYN puede expirar en el driver (TOK lento bajo carga) y
+       el reintento inmediato funciona; sin esto la pagina entera
+       caia con un solo fallo transitorio. Ventana por tiempo (90 s):
+       los wedges observados duran decenas de segundos. */
+    id = -5;
+    {
+        unsigned int t0ab = (unsigned)u_ticks();
+        for (intento = 0; intento < 40 && id <= 0; intento++) {
+            if (intento)
+                u_dormir(250);
+            id = u_tcp_abrir(ip, u.puerto, 0);
+            if (id <= 0 &&
+                (int)((unsigned)u_ticks() - t0ab) > 9000)
+                break;
+        }
+    }
     if (id <= 0) return -5;
     /* v2.4.3-browser: el presupuesto de transferencia cuenta desde la
        conexion establecida (el kernel puede tardar hasta ~10 s en el

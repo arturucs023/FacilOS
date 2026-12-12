@@ -4638,15 +4638,17 @@ static int nv_modo_p(const char *resto) {
         nv_ok(nv_contiene("Men\xc3\xba") &&
               nv_contiene("\xc3\xb1" "and" "\xc3\xba"),
               "acentos-utf8");
-        /* v2.5: la pagina /img-real (fotos grandes) NO va en esta
-           bateria a proposito: sus descargas en rafaga tumban la red
-           del kernel en QEMU tras ~40 conexiones acumuladas (los
-           siguientes tests fallan en cadena sin llegar al stub; es
-           churn TCP/RX del kernel bajo carga, no del navegador: en
-           proceso fresco las fotos decodifican y se ven). La
-           decodificacion grande se exige en t_fb (idec-jpg-reduce,
-           idec-png-grande) y la ruta /img-real queda en el stub para
-           prueba manual. Pendiente: endurecer churn TCP en el kernel. */
+        /* v2.5: pagina con fotos reales (JPEG 1600x1067 (~570KB
+           codificado) + PNG 700x280 + JPEG progresivo): carga y el
+           texto tras las fotos se ve. Que la foto grande decodifique
+           y se reduzca (y los topes) se verifica en t_fb
+           (idec-jpg-reduce, idec-png-grande): en la bateria el heap
+           de ~1.9MB se fragmenta y las fotos grandes pueden caer a
+           alt con gracia, sin que la carga falle nunca. El churn de
+           conexiones lo cubre t_churn (reintentos de apertura). */
+        nv_ok(nv_pagina("http://10.0.2.2:18080/img-real") == 0,
+              "imgreal-carga");
+        nv_ok(nv_contiene("TrasFotoReal"), "imgreal-texto");
         /* v2.5: pagina >512K por streaming (entera, sin truncar) */
         nv_ok(nv_pagina("http://10.0.2.2:18080/enorme") == 0,
               "enorme-carga");

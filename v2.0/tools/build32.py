@@ -579,6 +579,8 @@ _apps3 = [
     ("t_ns", ["t_ns.c"], True),
     # Hito 2 NetSurf: KAT del fetch HTTP/HTTPS sobre stubs locales.
     ("t_fetch", ["t_fetch.c"], True, False, True),
+    # v2.5: estres de churn TCP (diagnostico de red en sesiones largas).
+    ("t_churn", ["t_churn.c"], True, False, True),
     # v2.8: KAT del rasterizador propio (ttf.c + DejaVu Sans).
     ("t_font", ["t_font.c"], True),
     # Hito 3 NetSurf: navegador NetSurf (ugfx + nsfetch + hubbub/dom/css).
@@ -614,6 +616,8 @@ for _nom, _fs, _u, *_g in _apps3:
         _tope = 770048
         _ns1 = True
     if _nom == "t_fetch":
+        _tope = 1048576
+    if _nom == "t_churn":
         _tope = 1048576
     haz_programa(_nom, False, _fs, 3, _u, al_disco=WANT_DISK,
                  con_ugfx=bool(_g and _g[0]), tope=_tope, con_ns=_ns,
