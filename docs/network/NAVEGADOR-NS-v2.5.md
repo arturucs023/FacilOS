@@ -90,8 +90,8 @@ tope) sino el DOM y el heap de usuario (~1,9 MB). Cambios:
 **Churn TCP (mitigado)**: tras descargas grandes en ráfaga, el primer
 SYN de la conexión siguiente puede expirar en el driver (TOK lento
 bajo carga en QEMU) y tumbar la carga entera en cadena. Mitigación:
-`http_trae_x_cb` reintenta la apertura (4 intentos), como ya hacía
-HTTPS. Regresión dedicada: `t_churn` (120 fetches pequeños + 12
+`http_trae_x_cb` reintenta la apertura en una ventana de 90 s, como
+ya hacía HTTPS (este con 1 reintento). Regresión dedicada: `t_churn` (120 fetches pequeños + 12
 descargas de foto de ~570 KB + recuperación, en el FULL). La causa
 raíz en el driver RTL8139 (TOK tardío que deja `tx_ocupado` obsoleto)
 queda como trabajo de kernel aparte si se quiere eliminar el
