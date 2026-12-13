@@ -146,8 +146,17 @@ interleaved, AC espectral y refinamiento sucesivo con EOBRUN);
 los coeficientes cuantizados se almacenan por componente (tope
 ~1,5 MB) y con reducción de salida solo se guarda la baja
 frecuencia (primeros K en zigzag + mapa de no-cero). KATs
-`idec-jpgprog-*` en `t_fb`. Nota: el inflate previo ya fallaba con
-ciertos streams dinámicos concretos (también en HEAD); sin cambios.
+`idec-jpgprog-*` en `t_fb`.
+
+El inflate DEFLATE compartido tenía tres bugs viejos corregidos al
+verificarlo contra zlib/PIL en el host (streams fijo, dinámico y
+almacenado bit-idénticos): (1) el EOB en los últimos bits del
+stream no se decodificaba (`imh_dec` exigía 8 bits de peek; ahora
+completa con ceros a 8 y valida contra los bits reales, en LSB
+sin desplazar); (2) los bloques almacenados leían LEN desde un
+byte adelantado por la precarga del lector de bits (se realinea
+al byte del header); (3) la constante de chunk `tRNS` tenía un
+typo (`0x74424E53`) y la transparencia de paleta nunca se aplicaba.
 
 Layout deslizante para documentos enormes: cuando filas (4096) o
 texto (256 KB) se llenan durante la poda en streaming, se

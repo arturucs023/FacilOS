@@ -173,7 +173,21 @@ static int imh_construye(IMH *h, const unsigned char *lens, int ns) {
 static int imh_dec(IMBR *b, IMH *h) {
     unsigned x;
     int v;
-    if (imbr_ver(b, 8)) return -1;
+    if (imbr_ver(b, 8)) {
+        /* cola del stream: quedan <8 bits reales; se completa a 8
+           con ceros (el relleno DEFLATE es a cero) y solo vale si el
+           codigo cabe en los bits reales */
+        int disp = b->nbits;
+        if (disp <= 0) return -1;
+        /* LSB primero: el padding a cero va por encima, sin desplazar */
+        x = imbr_verbits(b, disp);
+        v = h->rapido[x];
+        if (v >= 0 && (v >> 9) <= disp) {
+            imbr_quita(b, v >> 9);
+            return v & 511;
+        }
+        return -1;
+    }
     x = imbr_verbits(b, 8);
     v = h->rapido[x];
     if (v >= 0) {
@@ -266,10 +280,14 @@ static int im_inflate_cb(const unsigned char *d, int n, int cap,
         imbr_quita(&b, 2);
         fin = ultimo;
         if (tipo == 0) {
-            /* almacenado: alinea a byte */
+            /* almacenado: alinea a byte (el lector pudo precargar
+               bytes en el buffer de bits: retroceder) */
             int len, nlen;
+            b.pos -= (b.nbits + 7) / 8;
+            if (b.nbits % 8) b.pos++;
             b.bits = 0;
             b.nbits = 0;
+            b.mal = 0;
             if (b.pos + 4 > b.n) return -1;
             len = b.d[b.pos] | (b.d[b.pos + 1] << 8);
             nlen = b.d[b.pos + 2] | (b.d[b.pos + 3] << 8);
@@ -560,7 +578,7 @@ int imgdec_png(const unsigned char *d, int n, int maxpx,
             for (i = 0; i < (int)len; i++)
                 pal[i] = d[pos + 8 + i];
             npal = (int)len / 3;
-        } else if (tp == 0x74424E53u) {    /* tRNS */
+        } else if (tp == 0x74524E53u) {    /* tRNS */
             if (tipo == 3) {
                 if (len > 256) return -1;
                 for (i = 0; i < (int)len; i++)
