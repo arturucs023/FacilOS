@@ -103,24 +103,60 @@ Motor Duktape 2.7 (amalgama vendorizada en thirdparty, MIT) enlazado
 solo en netsurf, con configuración freestanding propia en su
 `duk_custom.h` (sin rama Win32: detección desactivada en la config
 stock vendorizada) y tiempo/matemáticas/`strtod`/`sscanf`/
-`setjmp` propios en `nsshim.c` (x87 en asm; la FPU de usuario está
-activa, CR0.EM=0, pero el kernel no la salva en cambios de contexto:
-si otro proceso usa x87 a mitad de un script largo podría corromperse
-— documentado, fase futura si molesta).
+`setjmp` propios en `nsshim.c` (x87 en asm). El estado x87 se salva
+por proceso en el cambio de contexto (`FNSAVE`/`FRSTOR` de 108 B en
+`proc.c`): el núcleo es entero y no toca la FPU, así que un script
+largo ya no se corrompe si otro proceso usa x87 a mitad.
 
-Alcance de esta fase: los `<script>` (inline y `src`, en orden de
-documento) se recogen durante el parseo y se ejecutan **al cierre**,
-antes del layout final. `document.write` se acumula y se parsea como
-fragmento al final del body; `getElementById`, `createElement`,
-`getElementsByTagName`, `textContent`, `innerHTML` (parseo de
-fragmento real sobre el nodo), `appendChild`, `set/getAttribute`,
-`body/head/documentElement`, `console.*` (a serie), `alert`,
-`navigator.userAgent`, `location.href` y `window.onload` al final.
-Los scripts insertados por `document.write` no se ejecutan, los
-eventos no se disparan y un script no ve el DOM posterior a él
-(no hay semántica parser-inserted todavía). Límite de pasos por
-script vía el gancho de timeout (30M). Verificado en la batería
-(`js-dom/write/fpu/ext/inner`: `0.1+0.2` da `0.30000000000000004`).
+Los `<script>` son **parser-inserted**: se ejecutan al cerrar
+`</script>` dentro del callback de tokens, con el DOM parcial
+construido hasta ahí (la búsqueda de ids posteriores devuelve
+`null`). `document.write` se parsea como fragmento en ese mismo
+punto de inserción (padre actual de la pila) antes de que el parser
+siga, y los scripts dentro del fragmento escrito se ejecutan a su
+vez (profundidad acotada). El contexto JS es único por documento y
+vive durante el parseo; al cerrar llegan los eventos. DOM mínimo:
+`getElementById`, `createElement`, `getElementsByTagName`,
+`textContent`, `innerHTML` (parseo de fragmento real sobre el nodo;
+los scripts ahí insertados no se ejecutan), `appendChild`,
+`set/getAttribute`, `body/head/documentElement` (getters perezosos),
+`console.*` (a serie), `alert`, `navigator.userAgent`,
+`location.href`. Límite de pasos por script vía el gancho de
+timeout (30M). Verificado en la batería (`js-*`, `js3-*`:
+`0.1+0.2` da `0.30000000000000004`, write en sitio y script anidado
+ejecutado).
+
+Eventos básicos: `window`/`document`/elemento con
+`addEventListener`/`removeEventListener`, constructor `Event`
+mínimo (`type`, `target`, `currentTarget`, `bubbles`,
+`cancelBubble`, `defaultPrevented`, `preventDefault()`,
+`stopPropagation()`), `dispatchEvent` con burbuja
+nodo→…→documento→window, `element.click()`, `DOMContentLoaded` al
+cerrar el parseo y `load` + `window.onload` tras el CSS. El
+contexto se destruye al acabar la carga: un clic de ratón GUI
+posterior no puede disparar handlers (requeriría mantener
+documento+heap vivos entre navegaciones; fuera de alcance).
+Verificado con `ev-*` en la batería.
+
+Imágenes: el PNG ahora infla por filas en streaming (ventana LZ de
+32 KB + callback que desfiltra y convierte fila a fila, adler32
+incremental) sin búfer crudo `fil*alto`. El JPEG progresivo (SOF2)
+se decodifica con barridos múltiples (DC inicial/refinado
+interleaved, AC espectral y refinamiento sucesivo con EOBRUN);
+los coeficientes cuantizados se almacenan por componente (tope
+~1,5 MB) y con reducción de salida solo se guarda la baja
+frecuencia (primeros K en zigzag + mapa de no-cero). KATs
+`idec-jpgprog-*` en `t_fb`. Nota: el inflate previo ya fallaba con
+ciertos streams dinámicos concretos (también en HEAD); sin cambios.
+
+Layout deslizante para documentos enormes: cuando filas (4096) o
+texto (256 KB) se llenan durante la poda en streaming, se
+descartan las filas del medio conservando una cabecera fijada
+(primeros 64 KB de texto) y una cola reciente; el alto descartado
+queda como hueco en `NV_fy` (el scroll conserva la altura total y
+`diez-ventana-altura` lo verifica). Enlaces, campos e imágenes se
+compactan/desplazan; las filas soltadas ya no son alcanzables por
+scroll (a cambio, el final del documento sí se ve y se maqueta).
 
 La cola alta del catálogo creció a 10 MB con Duktape (ventana en
 `pag.c` + `build32.py`); `cd.c` (`CD_ALTO_MAX`) y el cargador
@@ -130,8 +166,8 @@ catálogo) se cargaba truncado y fallaba en silencio.
 
 ## Pendiente (orden)
 
-1. JPEG progresivo + inflate PNG en streaming (decodificar sin
-   buffer entero: hoy el crudo limita el PNG grande).
-3. Ventana de layout deslizante si se quieren ver las 100 MB enteras
-   haciendo scroll (hoy filas/texto acotados al principio).
-4. Stream tambien para ficheros locales grandes (hoy tope NV_MAXTEXTO).
+1. Causa raíz TOK en el driver RTL8139 (ver sección de churn TCP:
+   los reintentos de usuario mitigan, el driver sigue perdiendo
+   ACKs tras ráfagas).
+2. Stream también para ficheros locales grandes (hoy tope
+   NV_MAXTEXTO en la ruta buffered local).

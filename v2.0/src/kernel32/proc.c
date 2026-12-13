@@ -429,11 +429,20 @@ __attribute__((optimize("O0"))) static void cede_a(proc_t *p) {
         de->estado = EST_LISTO;
     if (de) {
         GUARDA_GPR(de);
+        /* x87 del saliente (el nucleo no la usa: sigue siendo la suya,
+           tambien tras venir de anillo 3 por IRQ o de una syscall). */
+        __asm__ volatile ("fnsave %0" : "=m"(de->fpu) : : "memory");
+        de->fpu_ok = 1;
     }
     proc_actual = p;
     p->estado = EST_EJECUTO;
     p->loteria = ++loteria;
     p->cedes++;
+    /* x87 del entrante (o estado limpio la primera vez). */
+    if (p->fpu_ok)
+        __asm__ volatile ("frstor %0" :: "m"(p->fpu) : "memory");
+    else
+        __asm__ volatile ("fninit" ::: "memory");
     if (p->es_usuario && p->modo) {
         pag_usa(p->di);
         entra_usuario(p);

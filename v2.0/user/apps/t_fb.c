@@ -1920,6 +1920,27 @@ static void prueba_imgdec(void) {
     }
     ok(imgdec_png(VPNG_GRANDE, (int)sizeof(VPNG_GRANDE), 150000,
        &w, &h, &rgb) != 0, "idec-png-tope");
+    /* v2.5: JPEG progresivo real (64x48 q92, barridos espectrales y
+       de refinamiento): decodifica entero (esc=1) y los pixeles
+       siguen el degradado de referencia PIL. */
+    ok(imgdec_jpg(VJPG_PROG, (int)sizeof(VJPG_PROG), 150000,
+       &w, &h, &rgb) == 0 && w == 64 && h == 48, "idec-jpgprog-carga");
+    if (rgb) {
+        unsigned char *pm = rgb + (24 * 64 + 32) * 3;
+        unsigned char *pe = rgb + (47 * 64 + 63) * 3;
+        int dm = 0, de = 0, t;
+        for (t = 0; t < 3; t++) {
+            int vm = pm[t] - (t == 0 ? 128 : t == 1 ? 119 : 110);
+            int ve = pe[t] - (t == 0 ? 252 : t == 1 ? 234 : 220);
+            if (vm < 0) vm = -vm;
+            if (ve < 0) ve = -ve;
+            if (vm > dm) dm = vm;
+            if (ve > de) de = ve;
+        }
+        ok(dm <= 8 && de <= 8, "idec-jpgprog-px");
+        u_free(rgb);
+        rgb = 0;
+    }
 }
 
 int main(void) {

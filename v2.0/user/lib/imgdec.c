@@ -8,7 +8,9 @@
  * v2.5: la salida JPEG se reduce en el decodificador (factor potencia
  * de dos, promedio por bloques) a <=640 px de ancho y <=400k px, para
  * que fotos grandes quepan en el heap de usuario (~1.9MB).
- * Progresivo (SOF2) no soportado.
+ * Progresivo (SOF2) con barridos multiples y refinamiento sucesivo;
+ * con reduccion se guardan solo los primeros K coeficientes en
+ * zigzag (baja frecuencia) y tope de almacenamiento ~1.5 MB.
  *
  * Limites duros en todos los bucles (datos web hostiles).
  */
@@ -199,7 +201,23 @@ static int imh_dec(IMBR *b, IMH *h) {
     }
 }
 
-/* ---------- inflate a bufer exacto ---------- */
+/* ---------- inflate con callback (streaming) ----------
+ * Ventana LZ de 32 KB: la salida se emite por trozos al callback sin
+ * materializar el bufer completo (PNG desfiltra por filas). */
+typedef int (*im_emite_fn)(void *ctx, const unsigned char *p, int n);
+static unsigned char im_ventana[32768];
+#define IM_EMITE(byte) do { \
+        unsigned char _byv = (unsigned char)(byte); \
+        if (o >= cap) return -1; \
+        im_ventana[o & 32767] = _byv; \
+        tampo[ntampo++] = _byv; \
+        o++; \
+        if (ntampo == (int)sizeof(tampo)) { \
+            if (emite(ctx, tampo, ntampo) != 0) return -1; \
+            ntampo = 0; \
+        } \
+    } while (0)
+
 
 static const short IM_LBASE[29] = {
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
@@ -219,13 +237,15 @@ static const unsigned char IM_DEXT[30] = {
     7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
 };
 
-static int im_inflate(const unsigned char *d, int n,
-                      unsigned char *sal, int cap) {
+static int im_inflate_cb(const unsigned char *d, int n, int cap,
+                         im_emite_fn emite, void *ctx) {
     IMBR b;
     int fin = 0, o = 0;
     IMH fijo_l = { { 0 } }, fijo_d = { { 0 } };
     unsigned char lf[288], df[32];
-    int i, hecho = 0;
+    int i;
+    unsigned char tampo[2048];
+    int ntampo = 0;
     /* tablas fijas (una vez) */
     for (i = 0; i < 288; i++)
         lf[i] = (unsigned char)(i < 144 ? 8 : i < 256 ? 9 :
@@ -256,8 +276,7 @@ static int im_inflate(const unsigned char *d, int n,
             b.pos += 4;
             if ((len ^ nlen) != 0xFFFF) return -1;
             if (b.pos + len > b.n) return -1;
-            if (o + len > cap) return -1;
-            for (i = 0; i < len; i++) sal[o++] = b.d[b.pos++];
+            for (i = 0; i < len; i++) IM_EMITE(b.d[b.pos++]);
             continue;
         }
         if (tipo == 1) {
@@ -328,8 +347,7 @@ static int im_inflate(const unsigned char *d, int n,
             int s = imh_dec(&b, hl);
             if (s < 0) return -1;
             if (s < 256) {
-                if (o >= cap) return -1;
-                sal[o++] = (unsigned char)s;
+                IM_EMITE(s);
             } else if (s == 256) {
                 break;
             } else {
@@ -353,30 +371,17 @@ static int im_inflate(const unsigned char *d, int n,
                     dis += (int)e;
                 }
                 if (dis <= 0 || dis > o) return -1;
-                if (o + lon > cap) return -1;
-                for (k2 = 0; k2 < lon; k2++)
-                    sal[o] = sal[o - dis], o++;
+                for (k2 = 0; k2 < lon; k2++) {
+                    unsigned char _by = im_ventana[(o - dis) & 32767];
+                    IM_EMITE(_by);
+                }
             }
         }
     }
-    hecho = o;
-    (void)hecho;
+    if (ntampo && emite(ctx, tampo, ntampo) != 0) return -1;
     return o;
 }
-
-static unsigned im_adler(const unsigned char *d, int n) {
-    unsigned a = 1, m = 0;
-    int i;
-    for (i = 0; i < n; i++) {
-        a += d[i];
-        m += a;
-        if ((i & 1023) == 1023) {
-            a %= 65521u;
-            m %= 65521u;
-        }
-    }
-    return ((m % 65521u) << 16) | (a % 65521u);
-}
+#undef IM_EMITE
 
 /* ---------- PNG ---------- */
 
@@ -386,6 +391,123 @@ static int im_paeth(int a, int b, int c) {
     if (pb < 0) pb = -pb;
     if (pc < 0) pc = -pc;
     return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+}
+
+/* v2.5: PNG en streaming por filas: el inflate emite trozos y cada
+ * fila (filtro + stride) se desfiltra y convierte al completarse,
+ * sin bufer crudo fil*alto. El adler32 se acumula incremental. */
+typedef struct {
+    unsigned char *dst;
+    unsigned char *prev;
+    unsigned char *fila;
+    int ancho, alto, stride, fil, tipo, prof, npal, ntrns, bppb;
+    const unsigned char *pal, *trns;
+    int y, en_fila, cont;
+    unsigned ad_a, ad_m;
+} IPNGF;
+
+static int im_png_conv_fila(IPNGF *s, int y) {
+    unsigned char *cur = s->fila + 1;
+    int x;
+    for (x = 0; x < s->ancho; x++) {
+        int r = 0, g = 0, bb = 0, al = 255;
+        if (s->tipo == 0) {
+            if (s->prof == 16)
+                r = g = bb = cur[x * 2];
+            else if (s->prof == 8)
+                r = g = bb = cur[x];
+            else {
+                int m = (1 << s->prof) - 1, v2;
+                v2 = (cur[x * s->prof / 8] >>
+                      (8 - s->prof - (x % (8 / s->prof)) * s->prof)) & m;
+                r = g = bb = (v2 * 255) / m;
+            }
+        } else if (s->tipo == 2) {
+            if (s->prof == 16) {
+                r = cur[x * 6];
+                g = cur[x * 6 + 2];
+                bb = cur[x * 6 + 4];
+            } else {
+                r = cur[x * 3];
+                g = cur[x * 3 + 1];
+                bb = cur[x * 3 + 2];
+            }
+        } else if (s->tipo == 3) {
+            int idx;
+            if (s->prof == 8)
+                idx = cur[x];
+            else {
+                int m = (1 << s->prof) - 1;
+                idx = (cur[x * s->prof / 8] >>
+                       (8 - s->prof -
+                        (x % (8 / s->prof)) * s->prof)) & m;
+            }
+            if (idx >= s->npal) return -1;
+            r = s->pal[idx * 3];
+            g = s->pal[idx * 3 + 1];
+            bb = s->pal[idx * 3 + 2];
+            if (idx < s->ntrns) al = s->trns[idx];
+        } else if (s->tipo == 4) {
+            r = g = bb = cur[x * 2];
+            al = cur[x * 2 + 1];
+        } else {
+            if (s->prof == 16) {
+                r = cur[x * 8];
+                g = cur[x * 8 + 2];
+                bb = cur[x * 8 + 4];
+                al = cur[x * 8 + 6];
+            } else {
+                r = cur[x * 4];
+                g = cur[x * 4 + 1];
+                bb = cur[x * 4 + 2];
+                al = cur[x * 4 + 3];
+            }
+        }
+        if (al != 255) {
+            r = (al * r + (255 - al) * 255) / 255;
+            g = (al * g + (255 - al) * 255) / 255;
+            bb = (al * bb + (255 - al) * 255) / 255;
+        }
+        s->dst[(y * s->ancho + x) * 3] = (unsigned char)r;
+        s->dst[(y * s->ancho + x) * 3 + 1] = (unsigned char)g;
+        s->dst[(y * s->ancho + x) * 3 + 2] = (unsigned char)bb;
+    }
+    return 0;
+}
+
+static int im_png_emite(void *ctx, const unsigned char *p, int n) {
+    IPNGF *s = (IPNGF *)ctx;
+    int i;
+    for (i = 0; i < n; i++) {
+        s->ad_a += p[i];
+        s->ad_m += s->ad_a;
+        if ((++s->cont & 1023) == 1023) {
+            s->ad_a %= 65521u;
+            s->ad_m %= 65521u;
+        }
+        s->fila[s->en_fila++] = p[i];
+        if (s->en_fila == s->fil) {
+            unsigned char *cur = s->fila + 1;
+            int ft = s->fila[0], xx;
+            if (ft > 4) return -1;
+            for (xx = 0; xx < s->stride; xx++) {
+                int a = xx >= s->bppb ? cur[xx - s->bppb] : 0;
+                int b2 = s->prev[xx];
+                int c = xx >= s->bppb ? s->prev[xx - s->bppb] : 0;
+                int v = cur[xx];
+                if (ft == 1) v += a;
+                else if (ft == 2) v += b2;
+                else if (ft == 3) v += (a + b2) >> 1;
+                else if (ft == 4) v += im_paeth(a, b2, c);
+                cur[xx] = (unsigned char)(v & 0xFF);
+            }
+            for (xx = 0; xx < s->stride; xx++) s->prev[xx] = cur[xx];
+            if (im_png_conv_fila(s, s->y) != 0) return -1;
+            s->y++;
+            s->en_fila = 0;
+        }
+    }
+    return 0;
 }
 
 int imgdec_png(const unsigned char *d, int n, int maxpx,
@@ -400,7 +522,6 @@ int imgdec_png(const unsigned char *d, int n, int maxpx,
     unsigned char trns[256];
     int npal = 0, ntrns = 0;
     int stride, fil;
-    unsigned char *crudo = 0, *prev = 0, *dst = 0;
     *w = 0;
     *h = 0;
     *rgb = 0;
@@ -500,160 +621,61 @@ int imgdec_png(const unsigned char *d, int n, int maxpx,
         IFREE(idat);
         return -1;
     }
-    crudo = (unsigned char *)IMALLOC(fil * alto);
-    if (!crudo) {
-        IFREE(idat);
-        return -1;
-    }
-    /* zlib: cabecera de 2 + datos + adler32 */
+    /* zlib: cabecera de 2 + datos + adler32; inflate en streaming */
     if (idlen < 6) {
         IFREE(idat);
-        IFREE(crudo);
         return -1;
     }
     {
-        int rc = im_inflate(idat + 2, idlen - 6, crudo, fil * alto);
+        IPNGF st;
+        int rc, bpp;
         unsigned ad;
-        if (rc != fil * alto) {
+        if (tipo == 0) bpp = prof;
+        else if (tipo == 2) bpp = prof * 3;
+        else if (tipo == 3) bpp = prof;
+        else if (tipo == 4) bpp = prof * 2;
+        else bpp = prof * 4;
+        st.bppb = (bpp + 7) / 8;
+        if (st.bppb < 1) st.bppb = 1;
+        st.dst = (unsigned char *)IMALLOC((unsigned)(ancho * alto * 3));
+        st.prev = (unsigned char *)IMALLOC(stride > 0 ? stride : 1);
+        st.fila = (unsigned char *)IMALLOC((unsigned)fil);
+        if (!st.dst || !st.prev || !st.fila) {
+            if (st.dst) IFREE(st.dst);
+            if (st.prev) IFREE(st.prev);
+            if (st.fila) IFREE(st.fila);
             IFREE(idat);
-            IFREE(crudo);
             return -1;
         }
+        st.ancho = ancho; st.alto = alto; st.stride = stride;
+        st.fil = fil; st.tipo = tipo; st.prof = prof;
+        st.npal = npal; st.ntrns = ntrns;
+        st.pal = pal; st.trns = trns;
+        st.y = 0; st.en_fila = 0; st.cont = 0;
+        st.ad_a = 1; st.ad_m = 0;
+        for (i = 0; i < stride; i++) st.prev[i] = 0;
+        rc = im_inflate_cb(idat + 2, idlen - 6, fil * alto,
+                           im_png_emite, &st);
         ad = ((unsigned)idat[idlen - 4] << 24) |
              ((unsigned)idat[idlen - 3] << 16) |
              ((unsigned)idat[idlen - 2] << 8) |
              (unsigned)idat[idlen - 1];
-        if (ad != im_adler(crudo, fil * alto)) {
+        if (rc != fil * alto || st.y != alto ||
+            ad != (((st.ad_m % 65521u) << 16) | (st.ad_a % 65521u))) {
+            IFREE(st.dst);
+            IFREE(st.prev);
+            IFREE(st.fila);
             IFREE(idat);
-            IFREE(crudo);
             return -1;
         }
+        IFREE(st.prev);
+        IFREE(st.fila);
+        IFREE(idat);
+        *w = ancho;
+        *h = alto;
+        *rgb = st.dst;
+        return 0;
     }
-    IFREE(idat);
-    idat = 0;
-    prev = (unsigned char *)IMALLOC(stride > 0 ? stride : 1);
-    dst = (unsigned char *)IMALLOC((unsigned)(ancho * alto * 3));
-    if (!prev || !dst) {
-        if (prev) IFREE(prev);
-        if (dst) IFREE(dst);
-        IFREE(crudo);
-        return -1;
-    }
-    for (i = 0; i < stride; i++) prev[i] = 0;
-    /* desfiltra + convierte por fila */
-    {
-        int y, x;
-        for (y = 0; y < alto; y++) {
-            unsigned char *f = crudo + y * fil;
-            int ft = f[0], xx;
-            unsigned char *cur = f + 1;
-            int bppb;  /* bytes por pixel para Sub (min 1) */
-            {
-                int bpp;
-                if (tipo == 0) bpp = prof;
-                else if (tipo == 2) bpp = prof * 3;
-                else if (tipo == 3) bpp = prof;
-                else if (tipo == 4) bpp = prof * 2;
-                else bpp = prof * 4;
-                bppb = (bpp + 7) / 8;
-                if (bppb < 1) bppb = 1;
-            }
-            if (ft > 4) {
-                IFREE(prev);
-                IFREE(dst);
-                IFREE(crudo);
-                return -1;
-            }
-            for (xx = 0; xx < stride; xx++) {
-                int a = xx >= bppb ? cur[xx - bppb] : 0;
-                int b2 = prev[xx], c = xx >= bppb ? prev[xx - bppb] : 0;
-                int v = cur[xx];
-                if (ft == 1) v += a;
-                else if (ft == 2) v += b2;
-                else if (ft == 3) v += (a + b2) >> 1;
-                else if (ft == 4) v += im_paeth(a, b2, c);
-                cur[xx] = (unsigned char)(v & 0xFF);
-            }
-            for (xx = 0; xx < stride; xx++) prev[xx] = cur[xx];
-            /* convierte fila a RGB */
-            for (x = 0; x < ancho; x++) {
-                int r = 0, g = 0, bb = 0, al = 255;
-                if (tipo == 0) {
-                    if (prof == 16) {
-                        r = g = bb = cur[x * 2];
-                    } else if (prof == 8) {
-                        r = g = bb = cur[x];
-                    } else {
-                        int m = (1 << prof) - 1, v2;
-                        v2 = (cur[x * prof / 8] >>
-                              (8 - prof - (x % (8 / prof)) * prof)) &
-                             m;
-                        r = g = bb = (v2 * 255) / m;
-                    }
-                } else if (tipo == 2) {
-                    if (prof == 16) {
-                        r = cur[x * 6];
-                        g = cur[x * 6 + 2];
-                        bb = cur[x * 6 + 4];
-                    } else {
-                        r = cur[x * 3];
-                        g = cur[x * 3 + 1];
-                        bb = cur[x * 3 + 2];
-                    }
-                } else if (tipo == 3) {
-                    int idx;
-                    if (prof == 8) {
-                        idx = cur[x];
-                    } else {
-                        int m = (1 << prof) - 1;
-                        idx = (cur[x * prof / 8] >>
-                               (8 - prof - (x % (8 / prof)) * prof)) &
-                              m;
-                    }
-                    if (idx >= npal) {
-                        IFREE(prev);
-                        IFREE(dst);
-                        IFREE(crudo);
-                        return -1;
-                    }
-                    r = pal[idx * 3];
-                    g = pal[idx * 3 + 1];
-                    bb = pal[idx * 3 + 2];
-                    if (idx < ntrns) al = trns[idx];
-                } else if (tipo == 4) {
-                    r = g = bb = cur[x * 2];
-                    al = cur[x * 2 + 1];
-                } else { /* tipo 6 */
-                    if (prof == 16) {
-                        r = cur[x * 8];
-                        g = cur[x * 8 + 2];
-                        bb = cur[x * 8 + 4];
-                        al = cur[x * 8 + 6];
-                    } else {
-                        r = cur[x * 4];
-                        g = cur[x * 4 + 1];
-                        bb = cur[x * 4 + 2];
-                        al = cur[x * 4 + 3];
-                    }
-                }
-                if (al != 255) {
-                    /* mezcla sobre blanco */
-                    r = (al * r + (255 - al) * 255) / 255;
-                    g = (al * g + (255 - al) * 255) / 255;
-                    bb = (al * bb + (255 - al) * 255) / 255;
-                }
-                dst[(y * ancho + x) * 3] = (unsigned char)r;
-                dst[(y * ancho + x) * 3 + 1] = (unsigned char)g;
-                dst[(y * ancho + x) * 3 + 2] = (unsigned char)bb;
-            }
-        }
-    }
-    IFREE(prev);
-    IFREE(crudo);
-    *w = ancho;
-    *h = alto;
-    *rgb = dst;
-    return 0;
 }
 
 /* ---------- JPEG baseline ---------- */
@@ -867,6 +889,691 @@ static void ij_idct1(const int *ent, int *sal) {
     }
 }
 
+/* ---------- JPEG progresivo (SOF2): barridos multiples ----------
+ * dcc: DC inicial/refinamiento, ac en espectral y refinamiento
+ * sucesivo con EOBRUN. Los coeficientes cuantizados se guardan por
+ * componente; con reduccion de salida (esc>1) solo la baja
+ * frecuencia (primeros K en zigzag) + mapa de bits de no-cero para
+ * consumir bien los bits de refinamiento de las posiciones
+ * descartadas. Presupuesto de almacenamiento ~1.5 MB. */
+typedef struct {
+    short *coef;                 /* [bloques][K] en orden zigzag */
+    unsigned long long *mapa;    /* K<64: bit k = coeficiente k != 0 */
+    int bw, bh, K;
+} IJC;
+
+static int ij_cnzs(const IJC *c, int blk, int k) {
+    if (k < c->K) return c->coef[blk * c->K + k] != 0;
+    return (int)((c->mapa[blk] >> k) & 1ULL);
+}
+
+static void ij_setnv(IJC *c, int blk, int k, int v) {
+    if (k < c->K) c->coef[blk * c->K + k] = (short)v;
+    if (c->mapa && v) c->mapa[blk] |= (1ULL << k);
+}
+
+static void ij_refina1(IJC *c, int blk, int k, int bit, int p1) {
+    short *cp;
+    if (!bit || k >= c->K) return;
+    cp = &c->coef[blk * c->K + k];
+    if ((*cp & p1) == 0) *cp = (short)(*cp + (*cp >= 0 ? p1 : -p1));
+}
+
+static int ij_recibe_raw(IJBR *b, int s) {
+    unsigned v;
+    if (!s) return 0;
+    if (s > 16 || ijbr_ver(b, s)) return (int)0x80000000;
+    v = ijbr_verbits(b, s);
+    ijbr_quita(b, s);
+    return (int)v;
+}
+
+static int ij_bit(IJBR *b) {
+    int bit;
+    if (ijbr_ver(b, 1)) return -1;
+    bit = (int)ijbr_verbits(b, 1);
+    ijbr_quita(b, 1);
+    return bit;
+}
+
+/* posicion del FF de la proxima marca tras un barrido */
+static int ij_pos_marca(IJBR *br) {
+    int p;
+    if (br->marca >= 0) return br->pos;
+    p = br->pos - br->nbits / 8;
+    if (p < 0) p = 0;
+    while (p + 1 < br->n) {
+        if (br->d[p] == 0xFF && br->d[p + 1] != 0x00 &&
+            br->d[p + 1] != 0xFF)
+            return p;
+        p++;
+    }
+    return -1;
+}
+
+static int ij_rst_sinc(IJBR *br, int esp) {
+    int p = ij_pos_marca(br), q;
+    if (p < 0) return -1;
+    q = p + 1;
+    while (q < br->n && br->d[q] == 0xFF) q++;
+    if (q >= br->n || br->d[q] != esp) return -1;
+    br->pos = q + 1;
+    br->nbits = 0;
+    br->bitbuf = 0;
+    br->marca = -1;
+    return 0;
+}
+
+static int ij_dc_primero(IJBR *br, IJH *hd, IJC *c, int blk, int Al,
+                         int *pred) {
+    int s = ijh_dec(br, hd), v = 0;
+    if (s < 0 || s > 11) {
+        return -1;
+    }
+    if (s) {
+        v = ij_recibe(br, s);
+        if (v == (int)0x80000000) return -1;
+    }
+    *pred += v << Al;
+    c->coef[blk * c->K] =
+        (short)(*pred > 32767 ? 32767 : *pred < -32767 ? -32767 : *pred);
+    if (c->mapa && *pred) c->mapa[blk] |= 1ULL;
+    return 0;
+}
+
+static int ij_dc_refino(IJBR *br, IJC *c, int blk, int Al) {
+    int bit = ij_bit(br);
+    if (bit < 0) return -1;
+    if (bit) c->coef[blk * c->K] |= (short)(1 << Al);
+    return 0;
+}
+
+static int ij_ac_primero(IJBR *br, IJH *ha, IJC *c, int blk, int Ss,
+                         int Se, int Al, int *eobrun) {
+    int k = Ss;
+    if (*eobrun > 0) { (*eobrun)--; return 0; }
+    while (k <= Se) {
+        int rs = ijh_dec(br, ha), r, s, v;
+        if (rs < 0) return -1;
+        r = (rs >> 4) & 15;
+        s = rs & 15;
+        if (s == 0) {
+            if (r < 15) {
+                *eobrun = 1 << r;
+                if (r) {
+                    v = ij_recibe_raw(br, r);
+                    if (v == (int)0x80000000) return -1;
+                    *eobrun += v;
+                }
+                (*eobrun)--;
+                return 0;
+            }
+            k += 16;
+            continue;
+        }
+        if (s > 10) return -1;
+        k += r;
+        if (k > Se) return -1;
+        v = ij_recibe(br, s);
+        if (v == (int)0x80000000) return -1;
+        ij_setnv(c, blk, k, v << Al);
+        k++;
+    }
+    return 0;
+}
+
+static int ij_ac_refino(IJBR *br, IJH *ha, IJC *c, int blk, int Ss,
+                        int Se, int Al, int *eobrun) {
+    int p1 = 1 << Al, k = Ss;
+    if (*eobrun == 0) {
+        while (k <= Se) {
+            int rs = ijh_dec(br, ha), r, s, quedan, nuevo = 0, nval = 0;
+            if (rs < 0) return -1;
+            r = (rs >> 4) & 15;
+            s = rs & 15;
+            if (s == 0) {
+                if (r < 15) {
+                    *eobrun = 1 << r;
+                    if (r) {
+                        int v = ij_recibe_raw(br, r);
+                        if (v == (int)0x80000000) return -1;
+                        *eobrun += v;
+                    }
+                    break;
+                }
+                quedan = 16;
+            } else if (s == 1) {
+                int bit = ij_bit(br);
+                if (bit < 0) return -1;
+                nval = bit ? p1 : -p1;
+                nuevo = 1;
+                quedan = r;
+            } else
+                return -1;
+            while (k <= Se) {
+                if (quedan == 0 && !nuevo)
+                    break;   /* ZRL completo: sigue el proximo RS */
+                if (ij_cnzs(c, blk, k)) {
+                    int bit = ij_bit(br);
+                    if (bit < 0) return -1;
+                    ij_refina1(c, blk, k, bit, p1);
+                    k++;
+                } else if (quedan > 0) {
+                    quedan--;
+                    k++;
+                } else {
+                    if (nuevo) {
+                        ij_setnv(c, blk, k, nval);
+                        k++;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if (*eobrun > 0) (*eobrun)--;
+    while (k <= Se) {
+        if (ij_cnzs(c, blk, k)) {
+            int bit = ij_bit(br);
+            if (bit < 0) return -1;
+            ij_refina1(c, blk, k, bit, p1);
+        }
+        k++;
+    }
+    return 0;
+}
+
+/* IDCT de un bloque ya des-cuantizado (raster) a px[64] */
+static void ij_idct_bloque(const short *q, unsigned char *pxo, int *f1) {
+    int kk, kk2, solo = 1;
+    for (kk2 = 1; kk2 < 64; kk2++)
+        if (q[kk2]) { solo = 0; break; }
+    if (solo) {
+        int v = (q[0] >= 0 ? (q[0] + 4) : (q[0] - 4)) / 8 + 128;
+        if (v < 0) v = 0;
+        if (v > 255) v = 255;
+        for (kk2 = 0; kk2 < 64; kk2++) pxo[kk2] = (unsigned char)v;
+        return;
+    }
+    for (kk2 = 0; kk2 < 8; kk2++) {
+        int e2[8], s2[8], t;
+        for (t = 0; t < 8; t++)
+            e2[t] = q[kk2 * 8 + t];
+        ij_idct1(e2, s2);
+        for (t = 0; t < 8; t++)
+            f1[kk2 * 8 + t] = s2[t];
+    }
+    for (kk2 = 0; kk2 < 8; kk2++) {
+        int e2[8], s2[8], t;
+        for (t = 0; t < 8; t++)
+            e2[t] = f1[t * 8 + kk2];
+        ij_idct1(e2, s2);
+        for (t = 0; t < 8; t++) {
+            int w2 = s2[t] + 128;
+            if (w2 < 0) w2 = 0;
+            if (w2 > 255) w2 = 255;
+            pxo[t * 8 + kk2] = (unsigned char)w2;
+        }
+    }
+    (void)kk;
+}
+
+static int imgdec_jpg_prog(const unsigned char *d, int n, int maxpx,
+                           int *w, int *h, unsigned char **rgb) {
+    int pos = 2, ancho = 0, alto = 0, ncomp = 0;
+    int maxH = 0, maxV = 0, ri = 0;
+    int qtab[4][64], qok[4] = { 0, 0, 0, 0 };
+    static IJH hdc[4], hac[4];
+    int dcok[4] = { 0, 0, 0, 0 }, acok[4] = { 0, 0, 0, 0 };
+    int cid[3], cH[3], cV[3], cTq[3], i, k;
+    IJC comp[3];
+    int esc = 1, outw = 0, outh = 0, K = 64, totb = 0;
+    unsigned char *sal = 0, *px = 0;
+    int *f1 = 0;
+    short *qr = 0;
+    int nmcu_w = 0, nmcu_h = 0, mx, my;
+    int nbarr = 0;
+    for (i = 0; i < 4; i++) { hdc[i].valido = 0; hac[i].valido = 0; }
+    for (i = 0; i < 3; i++) {
+        comp[i].coef = 0; comp[i].mapa = 0;
+        comp[i].bw = comp[i].bh = comp[i].K = 0;
+    }
+    *w = 0; *h = 0; *rgb = 0;
+    if (!d || n < 4 || d[0] != 0xFF || d[1] != 0xD8) return -1;
+    while (pos + 2 <= n) {
+        unsigned m, len;
+        if (d[pos] != 0xFF) goto mal;
+        m = d[pos + 1];
+        pos += 2;
+        while (m == 0xFF) {
+            if (pos >= n) goto mal;
+            m = d[pos++];
+        }
+        if (m == 0xD9) break;            /* EOI */
+        if (m == 0xDA) {                 /* SOS */
+            int nscan, sc_comp[3], sc_td[3], sc_ta[3];
+            int Ss, Se, Ah, Al, sos_pos, ci;
+            IJBR br;
+            if (pos + 2 > n) goto mal;
+            len = im_u16(d + pos);
+            if (len < 8 || pos + (int)len > n) goto mal;
+            nscan = d[pos + 2];
+            if (nscan < 1 || nscan > 3 ||
+                len != (unsigned)(6 + 2 * nscan))
+                goto mal;
+            Ss = d[pos + 3 + 2 * nscan];
+            Se = d[pos + 4 + 2 * nscan];
+            Ah = (d[pos + 5 + 2 * nscan] >> 4) & 15;
+            Al = d[pos + 5 + 2 * nscan] & 15;
+            for (i = 0; i < nscan; i++) {
+                int cs = d[pos + 3 + 2 * i], ta = d[pos + 4 + 2 * i];
+                sc_comp[i] = -1;
+                for (k = 0; k < ncomp; k++)
+                    if (cid[k] == cs) sc_comp[i] = k;
+                if (sc_comp[i] < 0) goto mal;
+                sc_td[i] = (ta >> 4) & 15;
+                sc_ta[i] = ta & 15;
+                if (sc_td[i] > 3 || sc_ta[i] > 3)
+                    goto mal;
+                /* la tabla solo hace falta si el barrido la usa:
+                   DC inicial usa Td; AC (inicial o refinado) usa Ta */
+                if (Ss == 0) {
+                    if (!(d[pos + 5 + 2 * nscan] >> 4) &&
+                        !dcok[sc_td[i]])
+                        goto mal;
+                } else if (!acok[sc_ta[i]])
+                    goto mal;
+            }
+            if (Ss > Se || Se > 63 || Ah > 13 || Al > 13) goto mal;
+            if (Ss == 0 && Se != 0) goto mal;
+            if (nscan > 1 && !(Ss == 0 && Se == 0)) goto mal;
+            if (ncomp == 1 && nscan > 1) goto mal;
+            sos_pos = pos + (int)len;
+            if (sos_pos < 0 || sos_pos > n) goto mal;
+            if (!comp[0].coef) {
+                /* primera pasada: rejilla, K y almacenamiento */
+                long bytes;
+                if (!ancho || !alto || !ncomp) goto mal;
+                esc = 1;
+                while (esc < 8 && (ancho + esc - 1) / esc > 640) esc *= 2;
+                while (esc < 8 &&
+                       (long)((ancho + esc - 1) / esc) *
+                       ((alto + esc - 1) / esc) > 400000L)
+                    esc *= 2;
+                outw = (ancho + esc - 1) / esc;
+                outh = (alto + esc - 1) / esc;
+                K = esc == 1 ? 64 : esc == 2 ? 21 : esc == 4 ? 10 : 6;
+                totb = 0;
+                for (i = 0; i < ncomp; i++) {
+                    int cw = (ancho * cH[i] + maxH - 1) / maxH;
+                    int chh = (alto * cV[i] + maxV - 1) / maxV;
+                    comp[i].bw = (cw + 7) / 8;
+                    comp[i].bh = (chh + 7) / 8;
+                    comp[i].K = K;
+                    totb += comp[i].bw * comp[i].bh;
+                }
+                for (;;) {
+                    bytes = (long)totb * (K * 2 + (K < 64 ? 8 : 0));
+                    if (bytes <= 1500000L || K <= 4) break;
+                    K = K == 64 ? 21 : K == 21 ? 16 : K == 16 ? 10 :
+                        K == 10 ? 6 : 4;
+                }
+                if (bytes > 1500000L) goto mal;
+                for (i = 0; i < ncomp; i++) {
+                    int nb = comp[i].bw * comp[i].bh, q;
+                    comp[i].K = K;
+                    comp[i].coef = (short *)IMALLOC((unsigned)(nb * K * 2));
+                    if (K < 64)
+                        comp[i].mapa = (unsigned long long *)
+                            IMALLOC((unsigned)(nb * 8));
+                    if (!comp[i].coef || (K < 64 && !comp[i].mapa))
+                        goto mal;
+                    for (q = 0; q < nb * K; q++) comp[i].coef[q] = 0;
+                    if (comp[i].mapa)
+                        for (q = 0; q < nb; q++) comp[i].mapa[q] = 0;
+                }
+                nmcu_w = (ancho + 8 * maxH - 1) / (8 * maxH);
+                nmcu_h = (alto + 8 * maxV - 1) / (8 * maxV);
+            }
+            ijbr_ini(&br, d, n, sos_pos);
+            if (nscan == 1) {
+                int c = sc_comp[0];
+                int total = comp[c].bw * comp[c].bh, blk, pred = 0;
+                int eobrun = 0, cnt = 0, esp = 0xD0;
+                IJH *hd = &hdc[sc_td[0]], *ha = &hac[sc_ta[0]];
+                for (blk = 0; blk < total; blk++) {
+                    int rc2;
+                    if (Ss == 0) {
+                        if (Ah == 0)
+                            rc2 = ij_dc_primero(&br, hd, &comp[c], blk,
+                                                Al, &pred);
+                        else
+                            rc2 = ij_dc_refino(&br, &comp[c], blk, Al);
+                    } else if (Ah == 0)
+                        rc2 = ij_ac_primero(&br, ha, &comp[c], blk, Ss,
+                                            Se, Al, &eobrun);
+                    else
+                        rc2 = ij_ac_refino(&br, ha, &comp[c], blk, Ss,
+                                           Se, Al, &eobrun);
+                    if (rc2) {
+                        goto mal;
+                    }
+                    cnt++;
+                    if (ri > 0 && (cnt % ri) == 0 && blk + 1 < total) {
+                        if (ij_rst_sinc(&br, esp)) goto mal;
+                        esp = 0xD0 + ((esp - 0xD0 + 1) & 7);
+                        pred = 0;
+                        eobrun = 0;
+                    }
+                }
+            } else {
+                int pred[3] = { 0, 0, 0 };
+                int cnt = 0, esp = 0xD0;
+                for (my = 0; my < nmcu_h; my++) {
+                    for (mx = 0; mx < nmcu_w; mx++) {
+                        for (ci = 0; ci < nscan; ci++) {
+                            int c = sc_comp[ci], by, bx;
+                            IJH *hd = &hdc[sc_td[ci]];
+                            for (by = 0; by < cV[c]; by++)
+                                for (bx = 0; bx < cH[c]; bx++) {
+                                    int gx2 = mx * cH[c] + bx;
+                                    int gy2 = my * cV[c] + by;
+                                    int rc2;
+                                    /* fuera de la rejilla propia:
+                                       bloque de padding, se decodifica
+                                       a un scratch y se descarta */
+                                    static short ijs_scratch[64];
+                                    IJC descartada;
+                                    IJC *dest = &comp[c];
+                                    int blk = gy2 * comp[c].bw + gx2;
+                                    if (gx2 >= comp[c].bw ||
+                                        gy2 >= comp[c].bh) {
+                                        descartada.coef = ijs_scratch;
+                                        descartada.mapa = 0;
+                                        descartada.bw = 1;
+                                        descartada.bh = 1;
+                                        descartada.K = comp[c].K;
+                                        dest = &descartada;
+                                        blk = 0;
+                                    }
+                                    if (Ah == 0)
+                                        rc2 = ij_dc_primero(&br, hd,
+                                                            dest,
+                                                            blk, Al,
+                                                            &pred[c]);
+                                    else
+                                        rc2 = ij_dc_refino(&br,
+                                                           dest,
+                                                           blk, Al);
+                                    if (rc2) {
+                        goto mal;
+                    }
+                                }
+                        }
+                        cnt++;
+                        if (ri > 0 && (cnt % ri) == 0 &&
+                            (mx + 1 < nmcu_w || my + 1 < nmcu_h)) {
+                            if (ij_rst_sinc(&br, esp)) goto mal;
+                            esp = 0xD0 + ((esp - 0xD0 + 1) & 7);
+                            pred[0] = pred[1] = pred[2] = 0;
+                        }
+                    }
+                }
+            }
+            nbarr++;
+            pos = ij_pos_marca(&br);
+            if (pos < 0) break;   /* fin sin EOI: se rinde lo decodificado */
+            continue;
+        }
+        if (m == 0xD0 || m == 0xD1 || m == 0xD2 || m == 0xD3 ||
+            m == 0xD4 || m == 0xD5 || m == 0xD6 || m == 0xD7 ||
+            m == 0x01)
+            continue;  /* sin longitud */
+        if (pos + 2 > n) goto mal;
+        len = im_u16(d + pos);
+        if (len < 2 || pos + (int)len > n) goto mal;
+        if (m == 0xC2) {         /* SOF2 */
+            int p = d[pos + 2];
+            if (p != 8) goto mal;
+            alto = (d[pos + 3] << 8) | d[pos + 4];
+            ancho = (d[pos + 5] << 8) | d[pos + 6];
+            ncomp = d[pos + 7];
+            if (!ancho || !alto || ancho > 4096 || alto > 4096)
+                goto mal;
+            if ((long)ancho * (long)alto > (long)maxpx) goto mal;
+            if (ncomp != 1 && ncomp != 3) goto mal;
+            if (len != (unsigned)(8 + 3 * ncomp)) goto mal;
+            maxH = maxV = 0;
+            for (i = 0; i < ncomp; i++) {
+                cid[i] = d[pos + 8 + 3 * i];
+                cH[i] = (d[pos + 9 + 3 * i] >> 4) & 15;
+                cV[i] = d[pos + 9 + 3 * i] & 15;
+                cTq[i] = d[pos + 10 + 3 * i];
+                if (cH[i] < 1 || cH[i] > 4 || cV[i] < 1 ||
+                    cV[i] > 4 || cTq[i] > 3)
+                    goto mal;
+                if (!qok[cTq[i]]) goto mal;
+                if (cH[i] > maxH) maxH = cH[i];
+                if (cV[i] > maxV) maxV = cV[i];
+            }
+        } else if (m == 0xC4) {         /* DHT */
+            int q = pos + 2, fin = pos + (int)len;
+            while (q + 17 <= fin) {
+                int tc = (d[q] >> 4) & 15, th = d[q] & 15;
+                unsigned char cnt[16], sim[256];
+                int ns2 = 0, t;
+                if (tc > 1 || th > 3) goto mal;
+                for (t = 0; t < 16; t++) {
+                    cnt[t] = d[q + 1 + t];
+                    ns2 += cnt[t];
+                }
+                if (ns2 > 256 || q + 17 + ns2 > fin) goto mal;
+                for (t = 0; t < ns2; t++)
+                    sim[t] = d[q + 17 + t];
+                if (tc == 0) {
+                    if (ijh_construye(&hdc[th], cnt, sim, ns2)) goto mal;
+                    dcok[th] = 1;
+                } else {
+                    if (ijh_construye(&hac[th], cnt, sim, ns2)) goto mal;
+                    acok[th] = 1;
+                }
+                q += 17 + ns2;
+            }
+        } else if (m == 0xDB) {        /* DQT */
+            int q = pos + 2, fin = pos + (int)len;
+            while (q + 65 <= fin) {
+                int prec = (d[q] >> 4) & 15, tq = d[q] & 15;
+                if (tq > 3) goto mal;
+                if (prec == 0) {
+                    for (k = 0; k < 64; k++)
+                        qtab[tq][IM_ZZ[k]] = d[q + 1 + k];
+                    q += 65;
+                } else if (prec == 1) {
+                    if (q + 129 > fin) goto mal;
+                    for (k = 0; k < 64; k++)
+                        qtab[tq][IM_ZZ[k]] = (d[q + 1 + 2 * k] << 8) |
+                                            d[q + 2 + 2 * k];
+                    q += 129;
+                } else
+                    goto mal;
+                qok[tq] = 1;
+            }
+        } else if (m == 0xDD) {        /* DRI */
+            if (len != 4) goto mal;
+            ri = im_u16(d + pos + 2);
+        }
+        pos += (int)len;
+    }
+    if (!ancho || !alto || !ncomp || !nbarr || !comp[0].coef) goto mal;
+    sal = (unsigned char *)IMALLOC((unsigned)(outw * outh * 3));
+    px = (unsigned char *)IMALLOC(16 * 64);
+    qr = (short *)IMALLOC(64 * 2);
+    f1 = (int *)IMALLOC(64 * 4);
+    if (!sal || !px || !qr || !f1) goto mal;
+    /* salida: misma conversion que baseline, desde los coeficientes */
+    for (my = 0; my < nmcu_h; my++) {
+        for (mx = 0; mx < nmcu_w; mx++) {
+            int boff = 0, ci;
+            unsigned char tpx[16 * 16 * 3];
+            int tw = 8 * maxH, th = 8 * maxV;
+            for (ci = 0; ci < ncomp; ci++) {
+                int by, bx;
+                for (by = 0; by < cV[ci]; by++)
+                    for (bx = 0; bx < cH[ci]; bx++) {
+                        int blk = (my * cV[ci] + by) * comp[ci].bw +
+                                  (mx * cH[ci] + bx);
+                        int kk;
+                        int en_rango = (mx * cH[ci] + bx < comp[ci].bw &&
+                                        my * cV[ci] + by < comp[ci].bh);
+                        for (kk = 0; kk < 64; kk++) {
+                            int zz = IM_ZZ[kk], v = 0;
+                            if (en_rango && kk < K) {
+                                v = comp[ci].coef[blk * K + kk] *
+                                    qtab[cTq[ci]][zz];
+                                if (v > 32767) v = 32767;
+                                if (v < -32767) v = -32767;
+                            }
+                            qr[zz] = (short)v;
+                        }
+                        ij_idct_bloque(qr, px + boff * 64, f1);
+                        boff++;
+                    }
+            }
+            {
+                int yy, xx;
+                for (yy = 0; yy < 8 * maxV; yy++) {
+                    for (xx = 0; xx < 8 * maxH; xx++) {
+                        int gx = mx * 8 * maxH + xx;
+                        int gy = my * 8 * maxV + yy;
+                        int yv, cb, cr, r2, g2, b2;
+                        if (gx >= ancho || gy >= alto)
+                            continue;
+                        if (ncomp == 1) {
+                            int cc = 0;
+                            int bl = (yy / 8) * cH[cc] + (xx / 8);
+                            int v = px[bl * 64 + (yy % 8) * 8 +
+                                       (xx % 8)];
+                            tpx[(yy * tw + xx) * 3] = (unsigned char)v;
+                            tpx[(yy * tw + xx) * 3 + 1] =
+                                (unsigned char)v;
+                            tpx[(yy * tw + xx) * 3 + 2] =
+                                (unsigned char)v;
+                        } else {
+                            int c0 = 0, c1 = 1, c2 = 2;
+                            int cx0 = xx * cH[c0] / maxH;
+                            int cy0 = yy * cV[c0] / maxV;
+                            int cx1 = xx * cH[c1] / maxH;
+                            int cy1 = yy * cV[c1] / maxV;
+                            int cx2 = xx * cH[c2] / maxH;
+                            int cy2 = yy * cV[c2] / maxV;
+                            int nbx0 = cH[c0] * cV[c0];
+                            int base1 = nbx0, base2;
+                            int bb0, bb1, bb2;
+                            bb0 = (cy0 / 8) * cH[c0] + (cx0 / 8);
+                            base2 = base1 + cH[c1] * cV[c1];
+                            bb1 = (cy1 / 8) * cH[c1] + (cx1 / 8);
+                            bb2 = (cy2 / 8) * cH[c2] + (cx2 / 8);
+                            yv = px[(bb0) * 64 + (cy0 % 8) * 8 +
+                                    (cx0 % 8)];
+                            cb = px[(base1 + bb1) * 64 +
+                                    (cy1 % 8) * 8 + (cx1 % 8)];
+                            cr = px[(base2 + bb2) * 64 +
+                                    (cy2 % 8) * 8 + (cx2 % 8)];
+                            {
+                                int tcb = cb - 128;
+                                int tcr = cr - 128;
+                                r2 = yv + (1436 * tcr +
+                                           (tcr >= 0 ? 512 : -512)) / 1024;
+                                g2 = yv - (352 * tcb +
+                                           (tcb >= 0 ? 512 : -512)) / 1024 -
+                                      (731 * tcr +
+                                       (tcr >= 0 ? 512 : -512)) / 1024;
+                                b2 = yv + (1814 * tcb +
+                                           (tcb >= 0 ? 512 : -512)) / 1024;
+                                if (r2 < 0) r2 = 0;
+                                if (r2 > 255) r2 = 255;
+                                if (g2 < 0) g2 = 0;
+                                if (g2 > 255) g2 = 255;
+                                if (b2 < 0) b2 = 0;
+                                if (b2 > 255) b2 = 255;
+                                tpx[(yy * tw + xx) * 3] =
+                                    (unsigned char)r2;
+                                tpx[(yy * tw + xx) * 3 + 1] =
+                                    (unsigned char)g2;
+                                tpx[(yy * tw + xx) * 3 + 2] =
+                                    (unsigned char)b2;
+                            }
+                        }
+                    }
+                }
+                {
+                    int ox0 = (mx * tw) / esc;
+                    int oy0 = (my * th) / esc;
+                    int ox1 = (mx * tw + tw) / esc;
+                    int oy1 = (my * th + th) / esc;
+                    int ox, oy, dx, dy;
+                    if (ox1 > outw) ox1 = outw;
+                    if (oy1 > outh) oy1 = outh;
+                    for (oy = oy0; oy < oy1; oy++) {
+                        for (ox = ox0; ox < ox1; ox++) {
+                            long sr = 0, sg = 0, sb = 0;
+                            int cnt = 0;
+                            unsigned char *q =
+                                sal + (oy * outw + ox) * 3;
+                            for (dy = 0; dy < esc; dy++) {
+                                int sy = oy * esc + dy;
+                                int tyy = sy - my * th;
+                                if (sy >= alto || tyy < 0 ||
+                                    tyy >= th)
+                                    continue;
+                                for (dx = 0; dx < esc; dx++) {
+                                    int sx = ox * esc + dx;
+                                    int txx = sx - mx * tw;
+                                    const unsigned char *pp;
+                                    if (sx >= ancho || txx < 0 ||
+                                        txx >= tw)
+                                        continue;
+                                    pp = tpx + (tyy * tw + txx) * 3;
+                                    sr += pp[0];
+                                    sg += pp[1];
+                                    sb += pp[2];
+                                    cnt++;
+                                }
+                            }
+                            if (cnt > 0) {
+                                q[0] = (unsigned char)(sr / cnt);
+                                q[1] = (unsigned char)(sg / cnt);
+                                q[2] = (unsigned char)(sb / cnt);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (i = 0; i < ncomp; i++) {
+        if (comp[i].coef) IFREE(comp[i].coef);
+        if (comp[i].mapa) IFREE(comp[i].mapa);
+    }
+    IFREE(px);
+    IFREE(qr);
+    IFREE(f1);
+    *w = outw;
+    *h = outh;
+    *rgb = sal;
+    return 0;
+mal:
+    for (i = 0; i < ncomp; i++) {
+        if (comp[i].coef) IFREE(comp[i].coef);
+        if (comp[i].mapa) IFREE(comp[i].mapa);
+    }
+    if (sal) IFREE(sal);
+    if (px) IFREE(px);
+    if (qr) IFREE(qr);
+    if (f1) IFREE(f1);
+    return -1;
+}
+
 int imgdec_jpg(const unsigned char *d, int n, int maxpx,
                int *w, int *h, unsigned char **rgb) {
     int pos = 0, ancho = 0, alto = 0, ncomp = 0;
@@ -967,7 +1674,8 @@ int imgdec_jpg(const unsigned char *d, int n, int maxpx,
                 if (cV[i] > maxV) maxV = cV[i];
             }
         } else if (m == 0xC2) {
-            return -1;  /* progresivo: no soportado */
+            /* v2.5: progresivo (SOF2) con decodificador propio */
+            return imgdec_jpg_prog(d, n, maxpx, w, h, rgb);
         } else if (m == 0xC4) {         /* DHT */
             int q = pos + 2, fin = pos + (int)len;
             while (q + 17 <= fin) {

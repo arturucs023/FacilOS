@@ -184,6 +184,10 @@ typedef struct {
     char *script_cur;        /* texto del script en curso (realloc) */
     int script_cur_n, script_cur_cap;
     char script_src[NV_MAXURL + 1];
+    int js_auto;                 /* v2.5: ejecutar scripts al cerrar
+                                    (parser-inserted); 0 en fragmentos
+                                    innerHTML/buffer tardio */
+    int js_prof;                 /* profundidad de ejecucion anidada */
     /* v2.4.3-browser: poda del DOM en documentos grandes (ver
        nv_poda_layout): maqueta y libera cada hijo del body/html al
        cerrarse, para que el DOM no crezca con todo el documento. */
@@ -309,6 +313,8 @@ static void nv_script_guarda(nv_t *e) {
     e->script_src[0] = 0;
 }
 
+static void nv_js_script_parser(nv_t *e);  /* definida en la seccion JS */
+
 static hubbub_error nv_tok(const hubbub_token *tk, void *pw) {
     nv_t *e = (nv_t *)pw;
     hubbub_parser_optparams prm;
@@ -367,8 +373,15 @@ static hubbub_error nv_tok(const hubbub_token *tk, void *pw) {
     if (tk->type == HUBBUB_TOKEN_END_TAG) {
         if (e->salta >= 0) {
             if (id == e->salta) {
-                if (id == T_SCRIPT)
-                    nv_script_guarda(e);
+                if (id == T_SCRIPT) {
+                    /* v2.5: parser-inserted: ejecutar ya (el DOM es el
+                       parcial hasta aqui y document.write se inserta
+                       en este punto); fragmentos no-auto solo guardan. */
+                    if (e->js_auto)
+                        nv_js_script_parser(e);
+                    else
+                        nv_script_guarda(e);
+                }
                 e->salta = -1;
                 prm.content_model.model =
                     HUBBUB_CONTENT_MODEL_PCDATA;
@@ -1574,8 +1587,21 @@ static int NV_ninline = 0;     /* elementos con style= aplicado */
 static unsigned NV_img_t0 = 0;
 static int NV_img_agotado = 0;
 
+/* ---- v2.5: ventana deslizante de layout para documentos enormes ----
+ * Cuando filas/texto llenan (poda en streaming), se descartan las
+ * filas del medio conservando la cabecera fijada (primeros 64 KB de
+ * texto: la vista inicial) y la cola reciente; el alto descartado se
+ * suma como hueco en NV_fy para que el scroll conserve la altura
+ * total. Enlaces/campos/imagenes se compactan y desplazan. */
+#define NV_PIN_TEXTO (64 * 1024)
+static int NV_y_hueco = 0;          /* alto descartado (entre pin y cola) */
+static int NV_filas_soltadas = 0;   /* filas descartadas en total */
+static int NV_ult_intento_filas = -1, NV_ult_intento_txt = -1;
+static void nv_fy_reconstruye(void);   /* cuerpo tras NV_pu (3953) */
+static int nv_ventana_desliza(void);
+
 static void nv_linea_nueva(void) {
-    if (NV_nfilas >= NV_MAXFILAS) return;
+    if (NV_nfilas >= NV_MAXFILAS && !nv_ventana_desliza()) return;
     NV_filas[NV_nfilas].ini = NV_ntxt;
     NV_filas[NV_nfilas].len = 0;
     NV_filas[NV_nfilas].fg = NV_fg;
@@ -1596,7 +1622,7 @@ static void nv_linea_nueva(void) {
 }
 
 static void nv_salto(void) {
-    if (NV_nfilas >= NV_MAXFILAS) return;
+    if (NV_nfilas >= NV_MAXFILAS && !nv_ventana_desliza()) return;
     NV_pend_esp = 0;
     NV_filas[NV_nfilas].len = NV_ntxt - NV_filas[NV_nfilas].ini;
     NV_nfilas++;
@@ -1605,7 +1631,7 @@ static void nv_salto(void) {
 
 /* bloque: si la linea actual tiene texto, la cierra */
 static void nv_bloque(void) {
-    if (NV_nfilas >= NV_MAXFILAS) return;
+    if (NV_nfilas >= NV_MAXFILAS && !nv_ventana_desliza()) return;
     NV_pend_esp = 0;
     if (NV_ntxt > NV_filas[NV_nfilas].ini)
         nv_salto();
@@ -1629,7 +1655,10 @@ static void nv_bloque(void) {
 
 /* v2.4.3-browser: fila separadora del margen inferior de un bloque. */
 static void nv_espacio(int px) {
-    if (px <= 0 || NV_nfilas >= NV_MAXFILAS) return;
+    if (px <= 0 || NV_nfilas >= NV_MAXFILAS) {
+        if (px <= 0) return;
+        if (!nv_ventana_desliza()) return;
+    }
     if (NV_ntxt > NV_filas[NV_nfilas].ini)
         nv_salto();
     if (NV_nfilas >= NV_MAXFILAS) return;
@@ -1719,11 +1748,12 @@ static int nv_ultimo_car(void) {
 
 /* vuelca un byte al buffer (con wrap medido); devuelve 0 si no cabe */
 static void nv_pon_byte(unsigned char c) {
-    if (NV_nfilas >= NV_MAXFILAS) return;
+    if (NV_nfilas >= NV_MAXFILAS && !nv_ventana_desliza()) return;
     if (c == '\n') {
         nv_salto();
         return;
     }
+    if (NV_ntxt >= NV_MAXTEXTO - 1 && !nv_ventana_desliza()) return;
     if (NV_ntxt >= NV_MAXTEXTO - 1) return;
     /* v2.8: el wrap es por ancho medido, no por celdas. No parte
        UTF-8: si la cola queda incompleta y el exceso es poco, el
@@ -3842,6 +3872,89 @@ static void nv_hubbub_err(uint32_t lin, uint32_t col,
 /* puente hubbub->dom global (evita 24K en pila) */
 static nv_t NV_pu;
 
+static void nv_fy_reconstruye(void) {
+    int i, pin = 0, y = 0;
+    while (pin < NV_nfilas &&
+           NV_filas[pin].ini + NV_filas[pin].len <= NV_PIN_TEXTO)
+        pin++;
+    for (i = 0; i < NV_nfilas; i++) {
+        NV_fy[i] = y;
+        y += NV_filas[i].alto;
+        if (i + 1 == pin) y += NV_y_hueco;
+    }
+    NV_fy[NV_nfilas] = y;
+}
+
+static int nv_ventana_desliza(void) {
+    int pin = 0, fin, i, drop_ini, drop_fin, drop_bytes, drop_n;
+    int drop_alto = 0, w;
+    if (!NV_pu.poda) return 0;
+    if (NV_nfilas == NV_ult_intento_filas &&
+        NV_ntxt == NV_ult_intento_txt)
+        return 0;
+    NV_ult_intento_filas = NV_nfilas;
+    NV_ult_intento_txt = NV_ntxt;
+    while (pin < NV_nfilas &&
+           NV_filas[pin].ini + NV_filas[pin].len <= NV_PIN_TEXTO)
+        pin++;
+    fin = NV_nfilas - 128;   /* margen: no tocar las ultimas filas */
+    if (fin <= pin) return 0;
+    drop_ini = pin ? NV_filas[pin - 1].ini + NV_filas[pin - 1].len : 0;
+    drop_fin = NV_filas[fin].ini;
+    if (drop_fin <= drop_ini) return 0;
+    drop_bytes = drop_fin - drop_ini;
+    drop_n = fin - pin;
+    for (i = pin; i < fin; i++) drop_alto += NV_filas[i].alto;
+    /* texto: la cola se mueve justo tras la cabecera fijada */
+    for (i = drop_fin; i < NV_ntxt; i++)
+        NV_txt[drop_ini + (i - drop_fin)] = NV_txt[i];
+    NV_ntxt -= drop_bytes;
+    for (i = fin; i < NV_nfilas; i++) NV_filas[i].ini -= drop_bytes;
+    for (i = fin; i < NV_nfilas; i++)
+        NV_filas[pin + (i - fin)] = NV_filas[i];
+    NV_nfilas -= drop_n;
+    NV_y_hueco += drop_alto;
+    NV_filas_soltadas += drop_n;
+    /* enlaces: se compactan; los que solapan lo soltado se pierden */
+    w = 0;
+    for (i = 0; i < NV_nenl; i++) {
+        if (NV_enl[i].f1 < pin) {
+            NV_enl[w++] = NV_enl[i];
+        } else if (NV_enl[i].f0 >= fin) {
+            NV_enl[i].f0 -= drop_n;
+            NV_enl[i].f1 -= drop_n;
+            NV_enl[w++] = NV_enl[i];
+        }
+    }
+    NV_nenl = w;
+    if (NV_foco_enl >= NV_nenl) NV_foco_enl = -1;
+    /* campos: igual (fila/alto) */
+    w = 0;
+    for (i = 0; i < NV_ncampos; i++) {
+        int f = NV_campos[i].fila, a = NV_campos[i].alto;
+        if (f < 0 || f + a <= pin) {
+            NV_campos[w++] = NV_campos[i];
+        } else if (f >= fin) {
+            NV_campos[i].fila -= drop_n;
+            NV_campos[w++] = NV_campos[i];
+        }
+    }
+    NV_ncampos = w;
+    if (NV_foco_campo >= NV_ncampos) NV_foco_campo = -1;
+    /* imagenes: desplazar su primera fila conservando la banda */
+    for (i = 0; i < NV_nimg; i++) {
+        int f = NV_img[i].fila;
+        if (f < 0) continue;
+        if (f >= fin)
+            NV_img[i].fila = f - drop_n;
+        else if (f >= pin)
+            NV_img[i].fila = pin - (fin - f);
+    }
+    nv_fy_reconstruye();
+    return 1;
+}
+
+
 /* v2.5: hojas externas <link rel="stylesheet"> (max 2, 6K cada una).
    Se traen tras el parse (el DOM ya esta en heap; nsfetch puede
    reusar su bufer estatico sin pisar la pagina). */
@@ -4073,15 +4186,11 @@ static void nv_poda_layout(void) {
     NV_pu.podar_padre = 0;
 }
 
-/* ---- v2.5 JS (Duktape): se ejecuta al cierre, antes del layout
- * final. Fase 1: scripts inline y externos en orden de documento,
- * console.log a serie, document.write (se parsea como fragmento en
- * el body al final), getElementById/createElement/
- * getElementsByTagName, textContent/innerHTML/get-setAttribute,
- * appendChild, body/head/documentElement, alert y onload. Los
- * scripts NO corren durante el parseo (no hay parser-inserted
- * semantics todavia): un script no ve el DOM posterior a el ni
- * document.write se inserta en su sitio, sino al final del body. ---- */
+/* ---- v2.5 JS (Duktape): scripts parser-inserted (se ejecutan al
+ * cerrar </script>, con el DOM parcial construido hasta ahi;
+ * document.write se parsea en ese mismo punto), eventos basicos
+ * (DOMContentLoaded/load/click con burbuja) y el DOM minimo de la
+ * fase 1. ---- */
 static long NV_js_pasos = 0;
 
 duk_bool_t dukky_check_timeout(void *udata) {
@@ -4112,6 +4221,8 @@ static void nv_js_fatal(void *udata, const char *msg) {
 /* buffer de document.write */
 static char *NV_js_write = 0;
 static int NV_js_write_n = 0, NV_js_write_cap = 0;
+/* contexto JS vivo durante el parseo (uno por documento) */
+static duk_context *NV_js_ctx = 0;
 
 static void nv_js_write_add(const char *s, int n) {
     int i;
@@ -4136,7 +4247,8 @@ static void nv_js_write_add(const char *s, int n) {
 /* Parsea un fragmento HTML dentro de un nodo existente (semilla de
  * pila = destino), reutilizando el handler de tokens sobre el
  * documento principal (sigue vivo durante el cierre). */
-static void nv_js_parse_en(dom_node *destino, const char *html, int n) {
+static void nv_js_parse_en(dom_node *destino, const char *html, int n,
+                           int js_auto) {
     nv_t frag;
     hubbub_parser *ps = 0;
     hubbub_parser_optparams prm;
@@ -4147,6 +4259,7 @@ static void nv_js_parse_en(dom_node *destino, const char *html, int n) {
     for (i = 0; i < (int)sizeof(frag); i++) b[i] = 0;
     frag.doc = NV_pu.doc;
     frag.salta = -1;
+    frag.js_auto = js_auto;   /* 1 solo para document.write en parseo */
     nv_empuja(&frag, destino, T_OTRO);
     r = hubbub_parser_create(0, 0, &ps);
     if (r != HUBBUB_OK || !ps) return;
@@ -4459,7 +4572,7 @@ static duk_ret_t nv_js_set_inner(duk_context *ctx) {
     const char *str = duk_to_string(ctx, 0);
     if (n && str) {
         nv_js_vacia(n);
-        nv_js_parse_en(n, str, (int)u_strlen(str));
+        nv_js_parse_en(n, str, (int)u_strlen(str), 0);
     }
     duk_push_undefined(ctx);
     return 1;
@@ -4691,9 +4804,349 @@ static void nv_js_def_acc(duk_context *ctx, const char *nom,
     duk_def_prop(ctx, obj, flags);
 }
 
+/* ---- eventos basicos: registro en el objeto global __ev
+ * (clave "w|tipo" para window, "n<ptr>|tipo" para nodos; el documento
+ * usa su puntero) y despacho con burbuja nodo->...->documento->window.
+ * Event minimo {type,target,currentTarget,bubbles,cancelBubble,
+ * defaultPrevented,preventDefault(),stopPropagation()}. ---- */
+static void nv_js_ev_clave(char *sal, int caps, dom_node *n,
+                           const char *tipo) {
+    int i = 0, k = 0;
+    if (!n) {
+        if (caps > 2) { sal[0] = 'w'; sal[1] = '|'; sal[2] = 0; i = 2; }
+    } else {
+        unsigned v = (unsigned)(uint32_t)n;
+        int s;
+        sal[i++] = 'n';
+        for (s = 28; s >= 0; s -= 4) {
+            unsigned d = (v >> s) & 15u;
+            sal[i++] = (char)(d < 10 ? '0' + (int)d : 'a' + (int)d - 10);
+        }
+        sal[i++] = '|';
+    }
+    while (tipo && tipo[k] && i < caps - 1) sal[i++] = tipo[k++];
+    sal[i] = 0;
+}
+
+static dom_node *nv_js_este_ev(duk_context *ctx) {
+    dom_node *n = 0;
+    duk_push_this(ctx);
+    duk_get_prop_string(ctx, -1, "__n");
+    if (duk_get_type(ctx, -1) == DUK_TYPE_POINTER)
+        n = (dom_node *)duk_get_pointer(ctx, -1);
+    duk_pop_2(ctx);
+    return n;   /* 0 = window (o this sin nodo) */
+}
+
+static duk_ret_t nv_js_ev_prevent(duk_context *ctx) {
+    duk_push_this(ctx);
+    duk_push_true(ctx);
+    duk_put_prop_string(ctx, -2, "defaultPrevented");
+    duk_pop(ctx);
+    duk_push_undefined(ctx);
+    return 1;
+}
+
+static duk_ret_t nv_js_ev_stop(duk_context *ctx) {
+    duk_push_this(ctx);
+    duk_push_true(ctx);
+    duk_put_prop_string(ctx, -2, "cancelBubble");
+    duk_pop(ctx);
+    duk_push_undefined(ctx);
+    return 1;
+}
+
+/* destino!=0: target = proxy(destino); destino==0 && tgt_ventana:
+ * target = window; destino==0 && !tgt_ventana: target = null. */
+static void nv_js_ev_objeto(duk_context *ctx, const char *tipo,
+                            dom_node *destino, int tgt_ventana,
+                            int burbujas) {
+    duk_idx_t o;
+    duk_push_object(ctx);
+    o = duk_get_top_index(ctx);
+    duk_push_string(ctx, tipo ? tipo : "");
+    duk_put_prop_string(ctx, o, "type");
+    if (destino)
+        nv_js_proxy(ctx, destino, 1);
+    else if (tgt_ventana)
+        duk_push_global_object(ctx);
+    else
+        duk_push_null(ctx);
+    duk_put_prop_string(ctx, o, "target");
+    duk_push_null(ctx);
+    duk_put_prop_string(ctx, o, "currentTarget");
+    if (burbujas) duk_push_true(ctx); else duk_push_false(ctx);
+    duk_put_prop_string(ctx, o, "bubbles");
+    duk_push_false(ctx);
+    duk_put_prop_string(ctx, o, "cancelBubble");
+    duk_push_false(ctx);
+    duk_put_prop_string(ctx, o, "defaultPrevented");
+    duk_push_c_function(ctx, nv_js_ev_prevent, 0);
+    duk_put_prop_string(ctx, o, "preventDefault");
+    duk_push_c_function(ctx, nv_js_ev_stop, 0);
+    duk_put_prop_string(ctx, o, "stopPropagation");
+}
+
+static void nv_js_ev_fuego(duk_context *ctx, dom_node *nodo,
+                           const char *tipo, duk_idx_t ev) {
+    char clave[48];
+    duk_idx_t reg, arr;
+    int i, len;
+    nv_js_ev_clave(clave, (int)sizeof(clave), nodo, tipo);
+    duk_get_global_string(ctx, "__ev");
+    reg = duk_get_top_index(ctx);
+    if (duk_get_type(ctx, reg) != DUK_TYPE_OBJECT) { duk_pop(ctx); return; }
+    duk_get_prop_string(ctx, reg, clave);
+    if (!duk_is_array(ctx, -1)) { duk_pop_2(ctx); return; }
+    arr = duk_get_top_index(ctx);
+    duk_get_prop_string(ctx, arr, "length");
+    len = (int)duk_to_number(ctx, -1);
+    duk_pop(ctx);
+    for (i = 0; i < len; i++) {
+        duk_get_prop_index(ctx, arr, (duk_idx_t)i);
+        if (!duk_is_callable(ctx, -1)) { duk_pop(ctx); continue; }
+        /* duk_pcall_method: pila [fn, this, arg] */
+        if (nodo)
+            nv_js_proxy(ctx, nodo, 1);
+        else
+            duk_push_global_object(ctx);
+        duk_dup(ctx, ev);
+        NV_js_pasos = 0;
+        if (duk_pcall_method(ctx, 1) != 0) {
+            u_print("JSERR ev ");
+            u_print(tipo);
+            u_print(" ");
+            u_print(duk_safe_to_string(ctx, -1));
+            u_print("\n");
+        }
+        duk_pop(ctx);
+    }
+    duk_pop_2(ctx);
+}
+
+/* Despacha el objeto evento (en el indice ev) desde destino subiendo
+ * por padres hasta el documento y la ventana. Devuelve 1 si no se
+ * llamo a preventDefault(). */
+static int nv_js_dispara_ev(duk_context *ctx, dom_node *destino,
+                            duk_idx_t ev) {
+    char tipo[32];
+    dom_node *cur = destino, *doc = (dom_node *)NV_pu.doc;
+    int burbujas = 1, r;
+    duk_get_prop_string(ctx, ev, "type");
+    {
+        const char *t = duk_to_string(ctx, -1);
+        int i = 0;
+        while (t && t[i] && i < 31) { tipo[i] = t[i]; i++; }
+        tipo[i] = 0;
+    }
+    duk_pop(ctx);
+    if (cur) dom_node_ref(cur);
+    for (;;) {
+        dom_node *sig = 0;
+        if (cur)
+            nv_js_proxy(ctx, cur, 1);
+        else
+            duk_push_global_object(ctx);
+        duk_put_prop_string(ctx, ev, "currentTarget");
+        nv_js_ev_fuego(ctx, cur, tipo, ev);
+        duk_get_prop_string(ctx, ev, "bubbles");
+        burbujas = duk_to_boolean(ctx, -1);
+        duk_pop(ctx);
+        duk_get_prop_string(ctx, ev, "cancelBubble");
+        r = duk_to_boolean(ctx, -1);
+        duk_pop(ctx);
+        if (r || !burbujas || !cur) break;
+        if (cur == doc) {
+            dom_node_unref(cur);
+            cur = 0;   /* siguiente: window */
+            continue;
+        }
+        if (dom_node_get_parent_node(cur, &sig) == DOM_NO_ERR && sig) {
+            dom_node_unref(cur);
+            cur = sig;
+        } else {
+            dom_node_unref(cur);
+            cur = doc;
+            if (cur) dom_node_ref(cur);
+        }
+    }
+    if (cur) dom_node_unref(cur);
+    duk_get_prop_string(ctx, ev, "defaultPrevented");
+    r = !duk_to_boolean(ctx, -1);
+    duk_pop(ctx);
+    return r;
+}
+
+static int nv_js_dispara(duk_context *ctx, dom_node *destino,
+                         const char *tipo) {
+    duk_idx_t ev;
+    int r;
+    nv_js_ev_objeto(ctx, tipo, destino, destino == 0, 1);
+    ev = duk_get_top_index(ctx);
+    r = nv_js_dispara_ev(ctx, destino, ev);
+    duk_pop(ctx);
+    return r;
+}
+
+static duk_ret_t nv_js_event_ctor(duk_context *ctx) {
+    const char *tipo = "";
+    int burbujas = 0;
+    if (duk_get_top(ctx) >= 1)
+        tipo = duk_to_string(ctx, 0);
+    if (duk_get_top(ctx) >= 2 && duk_is_object(ctx, 1)) {
+        duk_get_prop_string(ctx, 1, "bubbles");
+        burbujas = duk_to_boolean(ctx, -1);
+        duk_pop(ctx);
+    }
+    nv_js_ev_objeto(ctx, tipo, 0, 0, burbujas);
+    return 1;
+}
+
+/* __ev[clave] asegurada como array en la pila (con __ev debajo). */
+static duk_idx_t nv_js_ev_array(duk_context *ctx, const char *clave,
+                                int crear, duk_idx_t *reg_out) {
+    duk_idx_t reg;
+    duk_get_global_string(ctx, "__ev");
+    reg = duk_get_top_index(ctx);
+    if (reg_out) *reg_out = reg;
+    if (duk_get_type(ctx, reg) != DUK_TYPE_OBJECT) {
+        duk_push_undefined(ctx);
+        return duk_get_top_index(ctx);
+    }
+    duk_get_prop_string(ctx, reg, clave);
+    if (!duk_is_array(ctx, -1) && crear) {
+        duk_pop(ctx);
+        duk_push_array(ctx);
+        duk_dup(ctx, -1);
+        duk_put_prop_string(ctx, reg, clave);
+    }
+    return duk_get_top_index(ctx);
+}
+
+static duk_ret_t nv_js_add_ev(duk_context *ctx) {
+    char clave[48];
+    duk_idx_t reg, arr;
+    const char *tipo;
+    if (duk_get_top(ctx) < 2 || !duk_is_callable(ctx, 1)) {
+        duk_push_undefined(ctx);
+        return 1;
+    }
+    tipo = duk_to_string(ctx, 0);
+    nv_js_ev_clave(clave, (int)sizeof(clave), nv_js_este_ev(ctx), tipo);
+    arr = nv_js_ev_array(ctx, clave, 1, &reg);
+    if (duk_is_array(ctx, arr)) {
+        duk_get_prop_string(ctx, arr, "length");
+        {
+            duk_idx_t len = (duk_idx_t)duk_to_number(ctx, -1);
+            duk_pop(ctx);
+            duk_dup(ctx, 1);
+            duk_put_prop_index(ctx, arr, len);
+        }
+    }
+    duk_pop_2(ctx);   /* arr, __ev */
+    duk_push_undefined(ctx);
+    return 1;
+}
+
+static duk_ret_t nv_js_remove_ev(duk_context *ctx) {
+    char clave[48];
+    duk_idx_t reg, arr, narr;
+    const char *tipo;
+    int i, len, cnt = 0;
+    if (duk_get_top(ctx) < 2) {
+        duk_push_undefined(ctx);
+        return 1;
+    }
+    tipo = duk_to_string(ctx, 0);
+    nv_js_ev_clave(clave, (int)sizeof(clave), nv_js_este_ev(ctx), tipo);
+    arr = nv_js_ev_array(ctx, clave, 0, &reg);
+    if (duk_is_array(ctx, arr)) {
+        duk_get_prop_string(ctx, arr, "length");
+        len = (int)duk_to_number(ctx, -1);
+        duk_pop(ctx);
+        duk_push_array(ctx);
+        narr = duk_get_top_index(ctx);
+        for (i = 0; i < len; i++) {
+            duk_get_prop_index(ctx, arr, (duk_idx_t)i);
+            if (!duk_equals(ctx, -1, 1)) {
+                duk_put_prop_index(ctx, narr, (duk_idx_t)cnt++);
+            } else
+                duk_pop(ctx);
+        }
+        duk_dup(ctx, narr);
+        duk_put_prop_string(ctx, reg, clave);
+        duk_pop(ctx);   /* narr */
+    }
+    duk_pop_2(ctx);
+    duk_push_undefined(ctx);
+    return 1;
+}
+
+static duk_ret_t nv_js_dispatch_ev(duk_context *ctx) {
+    dom_node *destino = 0;
+    int r;
+    if (duk_get_top(ctx) < 1 || !duk_is_object(ctx, 0)) {
+        duk_push_false(ctx);
+        return 1;
+    }
+    duk_get_prop_string(ctx, 0, "target");
+    if (duk_get_type(ctx, -1) == DUK_TYPE_OBJECT) {
+        duk_get_prop_string(ctx, -1, "__n");
+        if (duk_get_type(ctx, -1) == DUK_TYPE_POINTER)
+            destino = (dom_node *)duk_get_pointer(ctx, -1);
+        duk_pop(ctx);
+    }
+    duk_pop(ctx);
+    if (!destino) {
+        destino = nv_js_este_ev(ctx);
+        if (destino)
+            nv_js_proxy(ctx, destino, 1);
+        else
+            duk_push_global_object(ctx);
+        duk_put_prop_string(ctx, 0, "target");
+    }
+    r = nv_js_dispara_ev(ctx, destino, 0);
+    duk_push_boolean(ctx, r);
+    return 1;
+}
+
+static duk_ret_t nv_js_elem_click(duk_context *ctx) {
+    dom_node *n = nv_js_este(ctx);
+    if (n) nv_js_dispara(ctx, n, "click");
+    duk_push_undefined(ctx);
+    return 1;
+}
+
+/* getters perezosos de document (el DOM crece durante el parseo) */
+static duk_ret_t nv_js_doc_busca(const char *tag, duk_context *ctx) {
+    int pres = 300000;
+    dom_node *n = 0;
+    if (NV_pu.doc)
+        n = nv_js_halla((dom_node *)NV_pu.doc, 0, tag, &pres);
+    if (n)
+        nv_js_proxy(ctx, n, 0);   /* halla ya dio referencia propia */
+    else
+        duk_push_null(ctx);
+    return 1;
+}
+static duk_ret_t nv_js_get_body(duk_context *ctx) {
+    return nv_js_doc_busca("body", ctx);
+}
+static duk_ret_t nv_js_get_head(duk_context *ctx) {
+    return nv_js_doc_busca("head", ctx);
+}
+static duk_ret_t nv_js_get_drel(duk_context *ctx) {
+    return nv_js_doc_busca("html", ctx);
+}
+
 static void nv_js_ini(duk_context *ctx) {
     int pres;
     dom_node *n;
+    /* registro de eventos */
+    duk_push_object(ctx);
+    duk_put_global_string(ctx, "__ev");
+    duk_push_c_function(ctx, nv_js_event_ctor, 2);
+    duk_put_global_string(ctx, "Event");
     /* prototipo de elemento (en el stash) */
     duk_push_heap_stash(ctx);
     duk_push_object(ctx);
@@ -4708,6 +5161,14 @@ static void nv_js_ini(duk_context *ctx) {
     duk_put_prop_string(ctx, -2, "setAttribute");
     duk_push_c_function(ctx, nv_js_get_attr, 1);
     duk_put_prop_string(ctx, -2, "getAttribute");
+    duk_push_c_function(ctx, nv_js_add_ev, 2);
+    duk_put_prop_string(ctx, -2, "addEventListener");
+    duk_push_c_function(ctx, nv_js_remove_ev, 2);
+    duk_put_prop_string(ctx, -2, "removeEventListener");
+    duk_push_c_function(ctx, nv_js_dispatch_ev, 1);
+    duk_put_prop_string(ctx, -2, "dispatchEvent");
+    duk_push_c_function(ctx, nv_js_elem_click, 0);
+    duk_put_prop_string(ctx, -2, "click");
     duk_put_prop_string(ctx, -2, "__elemproto");
     duk_pop(ctx);
     /* console */
@@ -4734,25 +5195,19 @@ static void nv_js_ini(duk_context *ctx) {
     duk_push_c_function(ctx, nv_js_get_by_tag, 1);
     duk_put_prop_string(ctx, -2, "getElementsByTagName");
     if (NV_pu.doc) {
-        pres = 300000;
-        n = nv_js_halla((dom_node *)NV_pu.doc, 0, "body", &pres);
-        if (n) {
-            nv_js_proxy(ctx, n, 0);
-            duk_put_prop_string(ctx, -2, "body");
-        }
-        pres = 300000;
-        n = nv_js_halla((dom_node *)NV_pu.doc, 0, "head", &pres);
-        if (n) {
-            nv_js_proxy(ctx, n, 0);
-            duk_put_prop_string(ctx, -2, "head");
-        }
-        pres = 300000;
-        n = nv_js_halla((dom_node *)NV_pu.doc, 0, "html", &pres);
-        if (n) {
-            nv_js_proxy(ctx, n, 0);
-            duk_put_prop_string(ctx, -2, "documentElement");
-        }
+        duk_push_pointer(ctx, (void *)NV_pu.doc);
+        duk_put_prop_string(ctx, -2, "__n");
     }
+    duk_push_c_function(ctx, nv_js_add_ev, 2);
+    duk_put_prop_string(ctx, -2, "addEventListener");
+    duk_push_c_function(ctx, nv_js_remove_ev, 2);
+    duk_put_prop_string(ctx, -2, "removeEventListener");
+    duk_push_c_function(ctx, nv_js_dispatch_ev, 1);
+    duk_put_prop_string(ctx, -2, "dispatchEvent");
+    nv_js_def_acc(ctx, "body", nv_js_get_body, 0);
+    nv_js_def_acc(ctx, "head", nv_js_get_head, 0);
+    nv_js_def_acc(ctx, "documentElement", nv_js_get_drel, 0);
+    (void)pres; (void)n;
     duk_put_global_string(ctx, "document");
     /* navigator / location / alert / window */
     duk_push_object(ctx);
@@ -4768,56 +5223,117 @@ static void nv_js_ini(duk_context *ctx) {
     duk_push_global_object(ctx);
     duk_dup_top(ctx);
     duk_put_global_string(ctx, "window");
+    /* addEventListener/dispatchEvent en el propio global (window) */
+    duk_push_global_object(ctx);
+    duk_push_c_function(ctx, nv_js_add_ev, 2);
+    duk_put_prop_string(ctx, -2, "addEventListener");
+    duk_push_c_function(ctx, nv_js_remove_ev, 2);
+    duk_put_prop_string(ctx, -2, "removeEventListener");
+    duk_push_c_function(ctx, nv_js_dispatch_ev, 1);
+    duk_put_prop_string(ctx, -2, "dispatchEvent");
+    duk_pop(ctx);
 }
 
-static void nv_js_ejecuta_todo(void) {
-    duk_context *ctx;
-    int i;
-    if (!NV_pu.nscripts) return;
+static duk_context *nv_js_ctx_asegura(void) {
+    if (NV_js_ctx) return NV_js_ctx;
     NV_js_write_n = 0;
     if (NV_js_write) NV_js_write[0] = 0;
-    ctx = duk_create_heap(nv_js_alloc, nv_js_realloc, nv_js_freefn,
-                          NULL, nv_js_fatal);
+    NV_js_ctx = duk_create_heap(nv_js_alloc, nv_js_realloc, nv_js_freefn,
+                                NULL, nv_js_fatal);
+    if (NV_js_ctx) nv_js_ini(NV_js_ctx);
+    return NV_js_ctx;
+}
+
+/* v2.5 parser-inserted: corre el script que acaba de cerrar (dentro
+ * del callback de tokens) y vacia document.write en el punto de
+ * insercion (padre actual de la pila) parseandolo ya, antes de que
+ * el parser siga. Los scripts dentro de ese fragmento se ejecutan a
+ * su vez (profundidad acotada). */
+static void nv_js_script_parser(nv_t *e) {
+    char *txt = e->script_cur;
+    char src[NV_MAXURL + 1];
+    char *ext = 0;
+    const char *codigo = 0;
+    duk_context *ctx;
+    int i;
+    for (i = 0; src[i] = e->script_src[i], e->script_src[i] && i < NV_MAXURL; i++)
+        ;
+    src[NV_MAXURL] = 0;
+    /* desenganchar la captura: el flush anidado reutiliza e */
+    e->script_cur = 0;
+    e->script_cur_n = 0;
+    e->script_cur_cap = 0;
+    e->script_src[0] = 0;
+    if ((!txt || !txt[0]) && !src[0]) {
+        if (txt) u_free(txt);
+        return;
+    }
+    if (NV_pu.js_prof > 8) {
+        if (txt) u_free(txt);
+        return;
+    }
+    if (src[0]) {
+        nsfetch_res_t rr;
+        if (!nv_resuelve(src, NV_tmpurl) && nv_es_url(NV_tmpurl) &&
+            nsfetch_get_ck_dyn(NV_tmpurl, &rr, 1048576, 12000u) ==
+                NSFETCH_OK &&
+            rr.cuerpo) {
+            /* el bufer dinamico no lleva NUL: copiar terminado */
+            ext = (char *)u_malloc((unsigned)(rr.tam + 1));
+            if (ext) {
+                int q;
+                for (q = 0; q < rr.tam; q++) ext[q] = rr.cuerpo[q];
+                ext[rr.tam] = 0;
+                codigo = ext;
+            }
+            u_free((void *)rr.cuerpo);
+        }
+        /* con src, el texto inline se ignora (como en HTML) */
+    } else
+        codigo = txt;
+    ctx = nv_js_ctx_asegura();
+    if (ctx && codigo && codigo[0]) {
+        duk_ret_t rc;
+        NV_pu.js_prof++;
+        NV_js_pasos = 0;
+        rc = duk_peval_string(ctx, codigo);
+        if (rc != 0) {
+            u_print("JSERR ");
+            u_print(duk_safe_to_string(ctx, -1));
+            u_print("\n");
+        }
+        duk_pop(ctx);
+        /* document.write: fragmento en el punto de insercion */
+        if (NV_js_write_n > 0) {
+            char *w = NV_js_write;
+            int wn = NV_js_write_n;
+            dom_node *dest = nv_cima(e);
+            NV_js_write = 0;
+            NV_js_write_n = 0;
+            NV_js_write_cap = 0;
+            if (dest)
+                nv_js_parse_en(dest, w, wn, 1);
+            if (w) u_free(w);
+        }
+        NV_pu.js_prof--;
+    }
+    if (ext) u_free(ext);
+    if (txt) u_free(txt);
+}
+
+/* Fin del parseo: DOMContentLoaded, load y onload; document.write
+ * tardio va al final del body (comportamiento previo). Sin ctx (sin
+ * scripts) no hay nada que hacer. */
+static void nv_js_fin(void) {
+    duk_context *ctx = NV_js_ctx;
     if (!ctx) {
         nv_script_libera(&NV_pu);
         return;
     }
-    nv_js_ini(ctx);
-    for (i = 0; i < NV_pu.nscripts; i++) {
-        const char *txt = NV_pu.scripts[i];
-        char *ext = 0;
-        duk_ret_t rc;
-        if (NV_pu.script_srcs[i] && NV_pu.script_srcs[i][0]) {
-            nsfetch_res_t rr;
-            txt = "";
-            if (!nv_resuelve(NV_pu.script_srcs[i], NV_tmpurl) &&
-                nv_es_url(NV_tmpurl) &&
-                nsfetch_get_ck_dyn(NV_tmpurl, &rr, 1048576, 12000u) ==
-                    NSFETCH_OK &&
-                rr.cuerpo) {
-                /* el bufer dinamico no lleva NUL: copiar terminado */
-                ext = (char *)u_malloc((unsigned)(rr.tam + 1));
-                if (ext) {
-                    int q;
-                    for (q = 0; q < rr.tam; q++) ext[q] = rr.cuerpo[q];
-                    ext[rr.tam] = 0;
-                    txt = ext;
-                }
-                u_free((void *)rr.cuerpo);
-            }
-        }
-        if (txt && txt[0]) {
-            NV_js_pasos = 0;
-            rc = duk_peval_string(ctx, txt);
-            if (rc != 0) {
-                u_print("JSERR ");
-                u_print(duk_safe_to_string(ctx, -1));
-                u_print("\n");
-            }
-            duk_pop(ctx);
-        }
-        if (ext) u_free(ext);
-    }
+    NV_js_ctx = 0;
+    if (NV_pu.doc)
+        nv_js_dispara(ctx, (dom_node *)NV_pu.doc, "DOMContentLoaded");
+    nv_js_dispara(ctx, 0, "load");
     duk_get_global_string(ctx, "onload");
     if (duk_is_callable(ctx, -1)) {
         NV_js_pasos = 0;
@@ -4833,7 +5349,7 @@ static void nv_js_ejecuta_todo(void) {
         dom_node *body =
             nv_js_halla((dom_node *)NV_pu.doc, 0, "body", &pres);
         if (body) {
-            nv_js_parse_en(body, NV_js_write, NV_js_write_n);
+            nv_js_parse_en(body, NV_js_write, NV_js_write_n, 0);
             dom_node_unref(body);
         }
         NV_js_write_n = 0;
@@ -4875,8 +5391,9 @@ static int nv_doc_cierre(hubbub_parser *ps, hubbub_error r) {
         NV_img_t0 = (unsigned)u_ticks();
         NV_img_agotado = 0;
     }
-    /* v2.5 JS: ejecutar los scripts recogidos antes del layout */
-    nv_js_ejecuta_todo();
+    /* v2.5 JS: DOMContentLoaded/load y onload (los scripts ya
+       corrieron parser-inserted durante el parseo) */
+    nv_js_fin();
     /* vuelca el arbol a filas de texto */
     nv_recorre((dom_node *)doc, 0);
     /* cierra la linea en curso */
@@ -4888,15 +5405,9 @@ static int nv_doc_cierre(hubbub_parser *ps, hubbub_error r) {
             NV_filas[NV_nfilas].estilo = 1;
         NV_nfilas++;
     }
-    /* v2.4.3-browser: y acumulada de las filas (alturas variables). */
-    {
-        int i;
-        for (i = 0; i < NV_nfilas; i++) {
-            int a = NV_filas[i].alto;
-            if (a < 1) a = 1;
-            NV_fy[i + 1] = NV_fy[i] + a;
-        }
-    }
+    /* v2.4.3-browser: y acumulada de las filas (alturas variables);
+       v2.5: incluye el hueco de la ventana deslizante. */
+    nv_fy_reconstruye();
     /* v2.4.3-browser: liberar libcss_node_data de cada nodo. Sin esto
        se fuga por pagina y el heap de 1.8M se agota en 2-3 paginas
        grandes (malloc NULL -> punteros basura en libdom/libcss). */
@@ -4920,6 +5431,10 @@ static int nv_doc_cierre(hubbub_parser *ps, hubbub_error r) {
 static void nv_reset_doc(void) {
     NV_ntxt = 0;
     NV_nfilas = 0;
+    NV_y_hueco = 0;
+    NV_filas_soltadas = 0;
+    NV_ult_intento_filas = -1;
+    NV_ult_intento_txt = -1;
     NV_nestilos = 0;
     NV_titulo[0] = 0;
     NV_meta_url[0] = 0;
@@ -4971,6 +5486,8 @@ static int nv_procesa(const unsigned char *pg, int n) {
         for (i = 0; i < (int)sizeof(NV_pu); i++) b[i] = 0;
     }
     NV_pu.doc = doc;
+    NV_pu.js_auto = 1;   /* v2.5: scripts parser-inserted */
+    NV_js_ctx = 0;
     NV_pu.npila = 0;
     NV_pu.salta = -1;
     NV_pu.estilo[0] = 0;
@@ -5184,6 +5701,8 @@ static int nv_stream_ini(nv_stream_t *e) {
         for (i = 0; i < (int)sizeof(NV_pu); i++) b[i] = 0;
     }
     NV_pu.doc = doc;
+    NV_pu.js_auto = 1;   /* v2.5: scripts parser-inserted */
+    NV_js_ctx = 0;
     NV_pu.poda = 1;   /* desde el inicio: el handler fija raiz/css_pend
                          al ver <html>/<body>; el layout podado entre
                          trozos solo se activa al superar 256K (como
@@ -5555,6 +6074,18 @@ static int nv_modo_p(const char *resto) {
               "js2-carga");
         nv_ok(nv_contiene("ExtJS"), "js-ext");
         nv_ok(nv_contiene("InnerOK"), "js-inner");
+        /* v2.5: parser-inserted (DOM parcial, write en sitio, script
+           anidado ejecutado) y eventos basicos */
+        nv_ok(nv_pagina("http://10.0.2.2:18080/script3") == 0,
+              "js3-carga");
+        nv_ok(nv_contiene("EscritoEnSitio"), "js3-write-sitio");
+        nv_ok(nv_contiene("Nested:Pre=true/Post=false"),
+              "js3-parser-inserted");
+        nv_ok(nv_contiene("new"), "js3-despues");
+        nv_ok(nv_pagina("http://10.0.2.2:18080/ev1") == 0, "ev-carga");
+        nv_ok(nv_contiene("[DCL:DOMContentLoaded]"), "ev-dcl");
+        nv_ok(nv_contiene("[click:b][click:b]"), "ev-click");
+        nv_ok(nv_contiene("[load][onload]"), "ev-load");
         /* v2.5: pagina >512K por streaming (entera, sin truncar) */
         nv_ok(nv_pagina("http://10.0.2.2:18080/enorme") == 0,
               "enorme-carga");
@@ -5564,6 +6095,10 @@ static int nv_modo_p(const char *resto) {
               "diez-carga");
         nv_ok(nv_contiene("PrincipioDiez"), "diez-texto");
         nv_ok(NV_ult_tam >= 10000000, "diez-tam");
+        /* v2.5: ventana deslizante: la altura total conservada
+           (hueco + filas vivas) refleja el documento entero, no solo
+           el tope de 4096 filas. */
+        nv_ok(NV_fy[NV_nfilas] > 1000000, "diez-ventana-altura");
         /* v2.8: galletas (/galleta fija dos, /eco-cookie las devuelve) */
         nv_navegar("http://10.0.2.2:18080/galleta", 1);
         nv_ok(NV_tiene, "galleta-carga");

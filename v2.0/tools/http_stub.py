@@ -777,8 +777,8 @@ def atiende(cn):
                          body))
         elif path == "/script2":
             body = ("<html><head><title>JS2</title></head><body>"
-                    "<script src=\"/hola.js\"></script>"
                     "<p id=\"u\">old</p>"
+                    "<script src=\"/hola.js\"></script>"
                     "<div id=\"d\">x</div>"
                     "<script>document.getElementById(\"d\").innerHTML"
                     " = \"<span>InnerOK</span>\";</script>"
@@ -792,6 +792,55 @@ def atiende(cn):
                     " = \"ExtJS\";\n").encode("latin1")
             cn.sendall(resp(200, "OK",
                          [("Content-Type", "application/javascript"),
+                          ("Content-Length", str(len(body)))],
+                         body))
+        elif path == "/script3":
+            # parser-inserted: el script ve solo el DOM ya parseado;
+            # document.write cae en su sitio y el script escrito se
+            # ejecuta a su vez al cerrar en el fragmento.
+            body = ("<html><head><title>JS3</title></head><body>"
+                    "<p id=\"antes\">old</p>"
+                    "<script>"
+                    "var pre = document.getElementById(\"antes\")"
+                    " !== null;"
+                    "var post = document.getElementById(\"despues\")"
+                    " !== null;"
+                    "document.write(\"<p>EscritoEnSitio</p>\");"
+                    "document.write(\"<scr\"+\"ipt>document."
+                    "getElementById('antes').textContent"
+                    "+=':Nested';</scr\"+\"ipt>\");"
+                    "</script>"
+                    "<p id=\"despues\">new</p>"
+                    "<script>"
+                    "document.getElementById(\"antes\").textContent"
+                    " += \":Pre=\" + pre + \"/Post=\" + post;"
+                    "</script>"
+                    "</body></html>").encode("latin1")
+            cn.sendall(resp(200, "OK",
+                         [("Content-Type", "text/html"),
+                          ("Content-Length", str(len(body)))],
+                         body))
+        elif path == "/ev1":
+            body = ("<html><head><title>EV1</title></head><body>"
+                    "<p id=\"b\">boton</p><p id=\"log\">?</p>"
+                    "<script>"
+                    "var log = document.getElementById(\"log\");"
+                    "function ap(x){ log.textContent += x; }"
+                    "document.addEventListener(\"DOMContentLoaded\","
+                    " function(ev){ ap(\"[DCL:\" + ev.type + \"]\"); });"
+                    "window.addEventListener(\"load\","
+                    " function(ev){ ap(\"[load]\"); });"
+                    "window.onload = function(){ ap(\"[onload]\"); };"
+                    "var b = document.getElementById(\"b\");"
+                    "b.addEventListener(\"click\", function(ev){"
+                    " ap(\"[click:\" + ev.target.id + \"]\"); });"
+                    "b.click();"
+                    "b.dispatchEvent(new Event(\"click\","
+                    " {bubbles:true}));"
+                    "</script>"
+                    "</body></html>").encode("latin1")
+            cn.sendall(resp(200, "OK",
+                         [("Content-Type", "text/html"),
                           ("Content-Length", str(len(body)))],
                          body))
         elif path == "/img-todo":

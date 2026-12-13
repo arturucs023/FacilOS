@@ -44,6 +44,12 @@ typedef struct {
     uint32_t k_ret;                        /* etiqueta de vuelta al ceder */
     void *sc_regs;              /* marco de la syscall en curso (por proceso) */
 
+    /* Estado x87 (FNSAVE, 108 B): se guarda al ceder y se restaura al
+       entrar; el nucleo es entero y no toca la FPU, asi que el estado
+       vivo al ceder es el del proceso saliente. fpu_ok=0: fninit. */
+    struct fpu108 { uint8_t b[108]; } fpu;
+    int fpu_ok;
+
     /* Regiones virtuales del proceso (v2.0: seguimiento para diagnostico
        y futura asignacion dinamica; el chequeo de destruccion las usa). */
 #define VMAR_N 8
