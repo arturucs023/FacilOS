@@ -29,7 +29,10 @@ static int pila[8];
 static char pnom[8][NNOM];
 static int prof = 0;
 
-static int sel = 0, scroll = 0, orden = 0;   /* orden: 0 nombre, 1 tipo */
+static int sel = 0, scroll = 0, orden = 0;   /* orden: 0 nombre, 1 tipo, 2 tamano */
+/* v2.5: filtro de lista en vivo (subcadena sin distincion de caso). */
+static char filtro[NNOM];
+static int fpos = 0, filtrando = 0;
 
 /* Arbol de carpetas. */
 typedef struct {
@@ -223,6 +226,11 @@ static void ordena(void) {
                 else if (tipos[j] == tipos[i] &&
                          u_strcmp(nombres[j], nombres[i]) < 0)
                     sw = 1;
+            } else if (orden == 2) {
+                if (tams[j] > tams[i]) sw = 1;
+                else if (tams[j] == tams[i] &&
+                         u_strcmp(nombres[j], nombres[i]) < 0)
+                    sw = 1;
             } else {
                 if (u_strcmp(nombres[j], nombres[i]) < 0) sw = 1;
             }
@@ -248,6 +256,24 @@ static void ordena(void) {
 }
 
 static void recarga(void);
+
+/* 1 si nom contiene filtro (sin caso). */
+static int coincide_filtro(const char *nom) {
+    int i, j, lf = 0;
+    while (filtro[lf]) lf++;
+    if (!lf) return 1;
+    for (i = 0; nom[i]; i++) {
+        for (j = 0; j < lf; j++) {
+            char a = nom[i + j], b = filtro[j];
+            if (!a) return 0;
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+            if (a != b) break;
+        }
+        if (j == lf) return 1;
+    }
+    return 0;
+}
 
 static int esta_expandido(int didx) {
     int i;
@@ -379,6 +405,11 @@ static void recarga(void) {
     while (nn < NENT && u_dir_hijo(dir, n, &d) >= 0) {
         /* v2.6: el nucleo ya agrupa el CD (Sistema/Red/Pruebas/Juegos);
            aqui se muestra todo tal cual viene. */
+        if (filtro[0] && !coincide_filtro(d.nombre)) {
+            n++;
+            if (n > 200) break;
+            continue;
+        }
         tipos[nn] = d.tipo;
         corta_utf8(nombres[nn], d.nombre, NNOM);
         tams[nn] = d.tam;
@@ -780,26 +811,33 @@ static void dibuja(ug_win_t *v) {
         int t = 0, q = 0;
         while (rt[q] && t < 120) adr[t++] = rt[q++];
         adr[t] = 0;
-        ug_rect(v, 4, TB_H + 4, v->w - 8, DIR_ALT, T_PANEL_BORDE);
+        ug_rect(v, 4, TB_H + 4, v->w - 260, DIR_ALT, T_PANEL_BORDE);
         ug_texto(v, 8, TB_H + 6, adr, T_PANEL_TEXTO);
+        /* v2.5: buscador (filtro en vivo de la lista) */
+        ug_texto(v, v->w - 252, TB_H + 6, "buscar:", T_PANEL_TEXTO);
+        ug_campo(v, v->w - 200, TB_H + 4, 188, filtro, fpos, filtrando);
     }
     /* cabeceras */
     ug_texto(v, 8, TB_H + 2 + DIR_ALT + 4, "Carpetas", C_AMARILLO);
     {
-        char c1[32], c3[16];
+        char c1[32], c2[16], c3[16];
         int t = 0, q = 0;
-        const char *s = orden ? "Nombre v" : "Nombre ^";
+        const char *s = orden == 0 ? "Nombre ^" : "Nombre";
         while (s[q] && t < 30) c1[t++] = s[q++];
         c1[t] = 0;
         q = 0;
         t = 0;
-        s = orden ? "Tipo ^" : "Tipo";
+        s = orden == 1 ? "Tipo ^" : "Tipo";
         while (s[q] && t < 14) c3[t++] = s[q++];
         c3[t] = 0;
+        q = 0;
+        t = 0;
+        s = orden == 2 ? "Tamano ^" : "Tamano";
+        while (s[q] && t < 14) c2[t++] = s[q++];
+        c2[t] = 0;
         ug_texto(v, 196, TB_H + 2 + DIR_ALT + 4, c1, C_AMARILLO);
         if (v->w > 480) {
-            ug_texto(v, 470, TB_H + 2 + DIR_ALT + 4, "Tamano",
-                     C_AMARILLO);
+            ug_texto(v, 470, TB_H + 2 + DIR_ALT + 4, c2, C_AMARILLO);
             ug_texto(v, 540, TB_H + 2 + DIR_ALT + 4, c3, C_AMARILLO);
         }
     }
@@ -1063,6 +1101,19 @@ int main(void) {
                 else if (k == 8 && ppos == 0) pidiendo = 0;
                 else if (k == 27) pidiendo = 0;
                 else ug_campo_tecla(pbuf, NNOM, &ppos, k);
+            } else if (filtrando) {
+                if (k == 13) {
+                    filtrando = 0;
+                } else if (k == 27) {
+                    filtro[0] = 0;
+                    fpos = 0;
+                    filtrando = 0;
+                    recarga();
+                } else {
+                    ug_campo_tecla(filtro, NNOM, &fpos, k);
+                    recarga();
+                }
+                dibuja(&v);
             } else if (viendo_prop) {
                 if (k == 27 || k == 13 || k == 8 || k == 'p' ||
                     k == 'P')
@@ -1115,9 +1166,13 @@ int main(void) {
             } else if (k == 'p' || k == 'P') {
                 if (sel >= 0 && sel < nn) viendo_prop = !viendo_prop;
             } else if (k == 'o' || k == 'O') {
-                orden = orden ? 0 : 1;
+                orden = (orden + 1) % 3;
                 recarga();
-                u_strcpy(msg, orden ? "orden: tipo" : "orden: nombre");
+                u_strcpy(msg, orden == 2 ? "orden: tamano" :
+                                orden ? "orden: tipo" : "orden: nombre");
+            } else if (k == 'f' || k == 'F' || k == '/') {
+                filtrando = 1;
+                dibuja(&v);
             } else if (k == 'u' || k == 'U') {
                 recarga();
                 u_strcpy(msg, "actualizado");
@@ -1130,6 +1185,16 @@ int main(void) {
             int b = -1;
             raton_lx = lx;
             raton_ly = ly;
+            /* campo buscar: clic enfoca, clic fuera suelta */
+            if (ug_dentro(lx, ly, v.w - 200, TB_H + 4, 188, DIR_ALT)) {
+                if (ug_clic(antes, ev.rbot) && !filtrando) {
+                    filtrando = 1;
+                    dibuja(&v);
+                }
+            } else if (filtrando && ug_clic(antes, ev.rbot)) {
+                filtrando = 0;
+                dibuja(&v);
+            }
             if (en_boton_barra(lx, ly, &b) && ug_clic(antes, ev.rbot)) {
                 pulsa_boton(b);
             } else if (!pidiendo && viendo_prop) {
@@ -1146,10 +1211,13 @@ int main(void) {
                 /* cabeceras: ordena */
                 int yc = TB_H + 2 + DIR_ALT + 4;
                 if (ly >= yc && ly < yc + 16 && ug_clic(antes, ev.rbot)) {
-                    if (lx >= 196 && (lx < 470 || v.w <= 480)) {
+                    if (lx >= 196 && lx < 470) {
                         orden = 0;
                         recarga();
-                    } else if (lx >= 540 || (lx >= 470 && v.w > 480)) {
+                    } else if (lx >= 470 && lx < 540) {
+                        orden = 2;
+                        recarga();
+                    } else if (lx >= 540) {
                         orden = 1;
                         recarga();
                     }

@@ -20,6 +20,10 @@ static int ksel = -1;
    en cada repintado: antes iba fija 80/240 y el dibujo real es
    78/238: fallaba el borde). */
 static int y_res0 = 78, y_btnfondo = 238;
+/* v2.5: campo de fecha/hora editable (AAAA/MM/DD HH:MM:SS). */
+static char hora_txt[24];
+static int hora_pos = 0, hora_edit = 0;
+static int y_hora = 0, y_btnhora = 0;
 
 #define N_MODOS 6
 /* Orden del CMOS 0x40 (ver arranque): 0=800x600, 1=640x480,
@@ -75,6 +79,55 @@ static void seccion(ug_win_t *v, int *y, const char *t) {
     ug_texto(v, 8, *y, t, C_AMARILLO);
     ug_linea(v, 8, *y + 17, v->w - 8, *y + 17, C_GRIS_OSCURO);
     *y += 24;
+}
+
+/* Formatea tj ([Y,M,D,h,m,s] CMOS) como AAAA/MM/DD HH:MM:SS. */
+static void hora_carga(const unsigned int *tj) {
+    static const int divs[6] = { 1000, 10, 10, 10, 10, 10 };
+    unsigned int an = tj[0] < 100 ? tj[0] + 2000 : tj[0];
+    unsigned int vals[6];
+    int i, t = 0;
+    vals[0] = an; vals[1] = tj[1]; vals[2] = tj[2];
+    vals[3] = tj[3]; vals[4] = tj[4]; vals[5] = tj[5];
+    for (i = 0; i < 6; i++) {
+        unsigned int x = vals[i];
+        if (i == 0) {
+            hora_txt[t++] = (char)('0' + (x / 1000) % 10);
+            hora_txt[t++] = (char)('0' + (x / 100) % 10);
+        }
+        hora_txt[t++] = (char)('0' + (x / 10) % 10);
+        hora_txt[t++] = (char)('0' + x % 10);
+        if (i < 2) hora_txt[t++] = '/';
+        else if (i == 2) hora_txt[t++] = ' ';
+        else if (i < 5) hora_txt[t++] = ':';
+        (void)divs;
+    }
+    hora_txt[t] = 0;
+    hora_pos = t;
+}
+
+/* Valida formato exacto y fija el reloj. 1 ok, 0 invalida. */
+static int hora_aplica(void) {
+    unsigned int v[6];
+    int i, ok = 1;
+    if (!hora_txt[0]) return 0;
+    for (i = 0; i < 19; i++) {
+        char c = hora_txt[i];
+        if (i == 4 || i == 7) { if (c != '/') ok = 0; }
+        else if (i == 10) { if (c != ' ') ok = 0; }
+        else if (i == 13 || i == 16) { if (c != ':') ok = 0; }
+        else if (c < '0' || c > '9') ok = 0;
+    }
+    if (hora_txt[19] || !ok) return 0;
+    v[0] = (unsigned)((hora_txt[0] - '0') * 1000 +
+                      (hora_txt[1] - '0') * 100 +
+                      (hora_txt[2] - '0') * 10 + (hora_txt[3] - '0'));
+    v[1] = (unsigned)((hora_txt[5] - '0') * 10 + (hora_txt[6] - '0'));
+    v[2] = (unsigned)((hora_txt[8] - '0') * 10 + (hora_txt[9] - '0'));
+    v[3] = (unsigned)((hora_txt[11] - '0') * 10 + (hora_txt[12] - '0'));
+    v[4] = (unsigned)((hora_txt[14] - '0') * 10 + (hora_txt[15] - '0'));
+    v[5] = (unsigned)((hora_txt[17] - '0') * 10 + (hora_txt[18] - '0'));
+    return u_reloj_fijar(v) == 0;
 }
 
 static void dibuja(ug_win_t *v, int srv, int act, int pref) {
@@ -158,8 +211,14 @@ static void dibuja(ug_win_t *v, int srv, int act, int pref) {
         ug_texto(v, 8, y, b, C_BLANCO);
         y += 16;
     }
-    ug_texto(v, 8, y, "(cambio de hora: no soportado)", C_GRIS);
+    if (!hora_txt[0] && !u_reloj(tj)) hora_carga(tj);
+    ug_texto(v, 8, y, "fecha y hora (editar y aplicar):", C_BLANCO);
     y += 18;
+    y_hora = y;
+    ug_campo(v, 8, y, 172, hora_txt, hora_pos, hora_edit);
+    y_btnhora = y;
+    ug_boton(v, 188, y, 120, 20, "aplicar hora", UG_BOTON_NORMAL);
+    y += 24;
     if (!u_info_memoria2(m)) {
         char b[48];
         int i = 0, k = 0;
@@ -252,6 +311,18 @@ int main(void) {
         if (t == UG_EV_RATON) {
             int lx = ev.rx - v.x, ly = ev.ry - (v.y + UG_CHROME);
             int i;
+            /* campo de fecha/hora: clic enfoca; boton aplica */
+            if (ug_dentro(lx, ly, 8, y_hora, 172, 20) &&
+                ug_clic(bot_antes, ev.rbot)) {
+                hora_edit = 1;
+                dibuja(&v, srv, act, pref);
+            } else if (ug_dentro(lx, ly, 188, y_btnhora, 120, 20) &&
+                       ug_clic(bot_antes, ev.rbot)) {
+                hora_edit = 0;
+                u_strcpy(msg, hora_aplica() ? "hora fijada" :
+                          "fecha invalida");
+                dibuja(&v, srv, act, pref);
+            }
             /* filas de resolucion (las fija dibuja en y_res0+i*17) */
             for (i = 0; i < N_MODOS; i++) {
                 int yy = y_res0 + i * 17;
@@ -279,7 +350,21 @@ int main(void) {
             /* Teclado: arriba/abajo mueve el cursor, Enter aplica
                (sin raton). */
             int k = ev.tecla;
-            if (k == TEC_ARRIBA_U || k == TEC_ABAJO_U) {
+            if (hora_edit) {
+                if (k == 13) {
+                    hora_edit = 0;
+                    u_strcpy(msg, hora_aplica() ? "hora fijada" :
+                              "fecha invalida");
+                } else if (k == 27) {
+                    unsigned int tj[6];
+                    hora_edit = 0;
+                    if (!u_reloj(tj)) hora_carga(tj);
+                    else hora_txt[0] = 0;
+                } else
+                    ug_campo_tecla(hora_txt, (int)sizeof(hora_txt),
+                                   &hora_pos, k);
+                dibuja(&v, srv, act, pref);
+            } else if (k == TEC_ARRIBA_U || k == TEC_ABAJO_U) {
                 if (ksel < 0) ksel = act;
                 else if (k == TEC_ARRIBA_U)
                     ksel = ksel <= 0 ? N_MODOS - 1 : ksel - 1;

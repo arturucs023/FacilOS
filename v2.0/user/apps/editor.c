@@ -11,7 +11,7 @@ void __main(void) {
  * Todo Ring3; unico cambio de nucleo: syscall 49 de modificadores. */
 
 #define MAXDOC 4
-#define MAXTXT 32768
+#define MAXTXT 131072   /* v2.5: 128KB por documento (antes 32KB) */
 #define MAXUND 128
 #define MAXCLP 8192
 #define MAXHIT 200
@@ -264,7 +264,7 @@ static int doc_ins(doc_t *d, int pos, const char *t, const unsigned char *e,
     unsigned char *de = 0, *dc = 0;
     int i;
     if (n <= 0) return 0;
-    if (!cabe(d, n)) { pon_msg("documento lleno (32KB)"); return -1; }
+    if (!cabe(d, n)) { pon_msg("documento lleno (128KB)"); return -1; }
     if (pos < 0) pos = 0;
     if (pos > d->len) pos = d->len;
     if (registra) {

@@ -2051,8 +2051,46 @@ __attribute__((optimize("O0"))) static void sc_66(regs_t *r, int di)
  }
 
 
+__attribute__((optimize("O0"))) static void sc_67(regs_t *r, int di)
+ {   /* reloj_fijar(buf) -> 0; buf: 6 x u32 [Y,M,D,h,m,s] decimales.
+        Escribe el CMOS (registros 9,8,7,4,2,0) en BCD tras esperar
+        a que UIP baje. -1 args/rango. */
+    uint32_t v[6];
+    r->eax = (uint32_t)-1;
+    if (di >= 0) {
+        if (!ptr_ok(di, r->ebx, 24, 0)) return;
+        if (pag_lee_usr((unsigned)di, r->ebx, v, 24)) return;
+    } else {
+        uint32_t *s = (uint32_t *)r->ebx;
+        int i;
+        for (i = 0; i < 6; i++) v[i] = s[i];
+    }
+    {
+        static const uint8_t regs[6] = { 9, 8, 7, 4, 2, 0 };
+        uint32_t ano = v[0];
+        int i;
+        if (v[1] < 1 || v[1] > 12 || v[2] < 1 || v[2] > 31 ||
+            v[3] > 23 || v[4] > 59 || v[5] > 59)
+            return;
+        if (ano >= 2000 && ano <= 2099) ano -= 2000;
+        else if (ano > 99) return;
+        v[0] = ano;
+        for (i = 0; i < 100000; i++) {
+            outb(0x70, 0x8A);
+            if (!(inb(0x71) & 0x80)) break;
+        }
+        for (i = 0; i < 6; i++) {
+            uint32_t x = v[i];
+            outb(0x70, (uint8_t)(0x80 | regs[i]));
+            outb(0x71, (uint8_t)(((x / 10) << 4) | (x % 10)));
+        }
+    }
+    r->eax = 0;
+    return;
+}
+
 typedef void (*sc_fn_t)(regs_t *r, int di);
-#define SC_N 67
+#define SC_N 68
 static sc_fn_t const sc_tabla[SC_N] = {
     [0] = sc_00,    [1] = sc_01,
     [2] = sc_02,
@@ -2122,6 +2160,7 @@ static sc_fn_t const sc_tabla[SC_N] = {
     [64] = sc_64,   /* v2.8-fuentes: mezcla alfa (mascara del proceso) */
     [65] = sc_65,   /* v2.5-disco: formatear/verificar volumen */
     [66] = sc_66,   /* v2.4-terminal: matar hijo (Ctrl+C del padre) */
+    [67] = sc_67,   /* v2.5: fijar reloj CMOS [Y,M,D,h,m,s] */
 };
 static const char *const sc_nombre[SC_N] = {
     [0] = "salir",

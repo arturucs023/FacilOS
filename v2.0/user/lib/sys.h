@@ -276,6 +276,11 @@ static inline int sys_reloj(unsigned int *v6) {
     return sys_llama(44, (int)v6, 0, 0);
 }
 
+/* v2.5: fija el reloj CMOS desde [Y,M,D,h,m,s] decimales. */
+static inline int sys_reloj_fijar(unsigned int *v6) {
+    return sys_llama(67, (int)v6, 0, 0);
+}
+
 /* v2.1-p1: byte de video en CMOS (op 0=leer, 1=escribir 0-3). */
 
 /* Cambio de resolucion en vivo (solo modos con soporte a 32bpp):

@@ -183,6 +183,7 @@ int u_dir_hijo(int dir, int n, udir_t *dst);  /* tipo o -1; dir<0 = actual */
 int u_dir_crear(const char *ruta);            /* 0 ok, -1 mal/existe */
 int u_renombrar(const char *ruta, const char *nuevo); /* 0,-1,-2 choca */
 int u_reloj(unsigned int *v6);                /* [Y,M,D,h,m,s], 0 ok */
+int u_reloj_fijar(unsigned int *v6);          /* v2.5: fija la hora */
 
 /* ---- video en vivo (syscalls 47-48) ---- */
 int u_video_modo(int w, int h);   /* 0 ok, -1 sin soporte, -2 sin memoria */

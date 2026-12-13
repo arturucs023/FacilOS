@@ -806,7 +806,7 @@ static void cmd_ayuda(const char *arg) {
     pon("Teclas: flechas editan, arriba/abajo historial,");
     pon("  repag/avpag y rueda desplazan la pantalla,");
     pon("  TAB completa (sigue a lo escrito), Ctrl+A/E inicio/fin,");
-    pon("  Ctrl+W palabra, Ctrl+U/K borra atras/adelante,");
+    pon("  Ctrl+W palabra, Ctrl+U/K borra atras/adelante, Ctrl+L limpia,");
     pon("  Ctrl+C cancela la linea o interrumpe el programa.");
 }
 
@@ -4326,10 +4326,14 @@ int main(void) {
                 (k >= 0xE200 && k <= 0xE219)) {
                 int idx = k >= 0xE200 ? k - 0xE200 : k - 0xE100;
                 if (idx == 0 || idx == 4 || idx == 22 ||
-                    idx == 20 || idx == 10 || idx == 2)
+                    idx == 20 || idx == 10 || idx == 2 || idx == 11)
                     pop_abierto = 0;
                 if (idx == 0) pos = 0;          /* Ctrl+A inicio */
                 else if (idx == 4) pos = nent;  /* Ctrl+E fin */
+                else if (idx == 11) {           /* Ctrl+L limpia */
+                    op_limpiar(0);
+                    desplaza = 0;
+                }
                 else if (idx == 22) borra_palabra_antes();
                 else if (idx == 20) borra_hasta_ini();
                 else if (idx == 10) borra_hasta_fin();

@@ -690,6 +690,10 @@ int u_renombrar(const char *ruta, const char *nuevo) {
 int u_reloj(unsigned int *v6) {
     return sys_reloj(v6);
 }
+/* v2.5: fija fecha/hora del sistema [Y,M,D,h,m,s] (0 ok, <0 error). */
+int u_reloj_fijar(unsigned int *v6) {
+    return sys_reloj_fijar(v6);
+}
 int u_video_modo(int w, int h) {
     return sys_video_modo(w, h);
 }

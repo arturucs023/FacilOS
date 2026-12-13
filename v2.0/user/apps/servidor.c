@@ -20,7 +20,7 @@ static int pan_w = 800, pan_h = 600, area_h = 570;
 #define PANT_H (pan_h)
 #define AREA_H (area_h)
 #define CROMO_H 20
-#define NMENU 8
+#define NMENU 11
 
 typedef struct {
     int usado;
@@ -370,10 +370,13 @@ static const char *menu_app(int i) {
     if (i == 0) return "terminal";
     if (i == 1) return "explorador";
     if (i == 2) return "netsurf";
-    if (i == 3) return "sysinfo";
-    if (i == 4) return "editor";
-    if (i == 5) return "configura";
-    if (i == 6) return "apagar";
+    if (i == 3) return "editor";
+    if (i == 4) return "calculadora";
+    if (i == 5) return "paint32";
+    if (i == 6) return "reloj";
+    if (i == 7) return "sysinfo";
+    if (i == 8) return "configura";
+    if (i == 9) return "apagar";
     return "reiniciar";
 }
 
@@ -426,11 +429,12 @@ static void dibuja_menu(void) {
     u_texto(26, y0 + 4, "FacilOS32", T_MENU_TEXTO);
     for (i = 0; i < NMENU; i++) {
         int yy = y0 + CROMO_H + i * 26;
-        /* menu_app: 0 terminal, 1 explorador, 2 netsurf, 3 sysinfo,
-           4 editor -> iconos 1, 2, 43, 4, 3; 5 configura -> 5;
-           6 apagar -> 41, 7 reiniciar -> 42. */
-        int ic = (i == 2) ? 43 : (i == 3) ? 4 : (i == 4) ? 3 :
-                 (i == 5) ? 5 : (i == 6) ? 41 : (i == 7) ? 42 : i + 1;
+        /* menu_app: 0 terminal, 1 explorador, 2 netsurf, 3 editor,
+           4 calculadora, 5 paint, 6 reloj, 7 sysinfo, 8 configura,
+           9 apagar, 10 reiniciar -> iconos sig. */
+        static const int menu_ic[11] = { 1, 2, 43, 3, 44, 45, 46, 4, 5,
+                                         41, 42 };
+        int ic = menu_ic[i];
         if (i == menu_sel)
             u_rectangulo(2, yy, 220, 26, T_MENU_SEL);
         dibuja_icono(ic, 8, yy + 5);
