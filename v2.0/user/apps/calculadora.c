@@ -1,11 +1,12 @@
-#include "ulib.h"
+#include "ugfx.h"
 
 void __main(void) {
 }
 
-/* Calculadora entera v2.5: teclado en pantalla (raton) y teclas.
- * Digitos, + - * /, Enter(=), %, sqrt (v), +/- (n), CE, C, <-, q/ESC.
- * Division entera (trunca). Desborde envuelve (como el nucleo). */
+/* calculadora (v2.5): ventana ugfx con teclado en pantalla (raton)
+ * y teclas. Tamano libre (esquina del servidor): el teclado se
+ * adapta a v.w/v.h en cada DRAW. Cerrar con la X, minimizar con _.
+ * Digitos, + - * /, Enter(=), %, sqrt (v), +/- (n), CE, C, <-, q. */
 
 static char ent[18];
 static int nent = 0;
@@ -19,10 +20,7 @@ static const char *teclas[20] = {
     "0", "+/-", "sqrt", "%", "="
 };
 #define TEC_COLS 5
-#define TEC_X0 190
-#define TEC_Y0 176
-#define TEC_W 84
-#define TEC_H 46
+#define TEC_Y0 96
 
 static void aplica(void) {
     if (error || pendiente == 0) return;
@@ -115,118 +113,121 @@ static void tecla_pulsa(int idx) {
     }
 }
 
-static int tecla_en(int x, int y) {
-    int c, r;
-    if (x < TEC_X0 || y < TEC_Y0) return -1;
-    c = (x - TEC_X0) / TEC_W;
-    r = (y - TEC_Y0) / TEC_H;
+/* Celda del teclado segun el tamano actual de la ventana. */
+static void celda(ug_win_t *v, int *cw, int *ch) {
+    *cw = (v->w - 20) / TEC_COLS;
+    *ch = (v->h - TEC_Y0 - 12) / 4;
+    if (*cw < 28) *cw = 28;
+    if (*ch < 24) *ch = 24;
+}
+
+static int tecla_en(ug_win_t *v, int x, int y) {
+    int cw, ch, c, r;
+    celda(v, &cw, &ch);
+    if (x < 10 || y < TEC_Y0) return -1;
+    c = (x - 10) / cw;
+    r = (y - TEC_Y0) / ch;
     if (c < 0 || c >= TEC_COLS || r < 0 || r >= 4) return -1;
-    if ((x - TEC_X0) % TEC_W < 4 || (y - TEC_Y0) % TEC_H < 4) return -1;
+    if ((x - 10) % cw < 3 || (y - TEC_Y0) % ch < 3) return -1;
     return r * TEC_COLS + c;
 }
 
-static void dibuja(void) {
+static void dibuja(ug_win_t *v) {
     char vis[32];
-    int i;
-    u_destino(1);
-    u_limpiar(C_NEGRO);
-    u_rectangulo(170, 44, 460, 470, C_AZUL);
-    u_rectangulo(180, 54, 440, 64, C_NEGRO);
+    int i, cw, ch;
+    celda(v, &cw, &ch);
+    ug_comienza(v);
+    ug_limpia(v, T_VENT_FONDO);
+    ug_relleno(v, 10, 8, v->w - 20, 58, C_NEGRO);
     if (error) u_strcpy(vis, "Error");
     else if (nent) {
         for (i = 0; i < nent && i < 30; i++) vis[i] = ent[i];
         vis[i] = 0;
     } else u_itoa(acc, vis);
-    u_texto(600 - u_strlen(vis) * 8, 72, vis, C_VERDE_CLARO);
-    u_texto(190, 132,
-            pendiente == '+' ? "+  (operando...)" :
-            pendiente == '-' ? "-  (operando...)" :
-            pendiente == '*' ? "*  (operando...)" :
-            pendiente == '/' ? "/  (operando...)" : "lista", C_GRIS);
-    /* teclado en pantalla */
+    ug_texto(v, v->w - 18 - u_strlen(vis) * 8, 28, vis, C_VERDE_CLARO);
+    ug_texto(v, 12, 72,
+             pendiente == '+' ? "+  (operando...)" :
+             pendiente == '-' ? "-  (operando...)" :
+             pendiente == '*' ? "*  (operando...)" :
+             pendiente == '/' ? "/  (operando...)" : "lista", C_GRIS);
     for (i = 0; i < 20; i++) {
-        int x = TEC_X0 + (i % TEC_COLS) * TEC_W;
-        int y = TEC_Y0 + (i / TEC_COLS) * TEC_H;
+        int x = 10 + (i % TEC_COLS) * cw;
+        int y = TEC_Y0 + (i / TEC_COLS) * ch;
         int es_op = !u_strcmp(teclas[i], "=") || !u_strcmp(teclas[i], "C");
-        u_rectangulo(x + 2, y + 2, TEC_W - 4, TEC_H - 4,
-                     i == hover ? C_GRIS_OSCURO :
-                     es_op ? C_AZUL_CLARO : C_GRIS);
-        u_texto(x + (TEC_W - u_strlen(teclas[i]) * 8) / 2, y + 16,
-                teclas[i], C_BLANCO);
+        ug_relleno(v, x + 2, y + 2, cw - 4, ch - 4,
+                   i == hover ? C_GRIS_OSCURO :
+                   es_op ? C_AZUL_CLARO : C_GRIS);
+        ug_texto(v, x + (cw - u_strlen(teclas[i]) * 8) / 2,
+                 y + (ch - 16) / 2, teclas[i], C_BLANCO);
     }
-    u_texto(190, 372, "clic o teclas: 0-9 + - * / % Enter  v=sqrt n=+/-",
-            C_CYAN);
-    u_texto(190, 392, "Entera: la division trunca. ESC sale.", C_GRIS_OSCURO);
-    u_presentar(170, 44, 460, 470);
+    ug_fin(v);
 }
 
 int main(void) {
+    const char *a = u_args();
+    ug_win_t v;
+    ug_ev_t ev;
+    int srv = 0, antes = 0;
+    while (*a == ' ') a++;
+    srv = u_atoi(a);
+    if (srv <= 0) return 99;
     ent[0] = 0;
-    dibuja();
-    {
-        int prev_bot = 0;
-        for (;;) {
-            if (u_hay_tecla()) {
-                int t = u_tecla();
-                if (t == 'q' || t == 'Q' || t == 27) return 0;
-                if (error) {
-                    if (t == 'c' || t == 'C') {
-                        tecla_pulsa(4);   /* C */
-                        dibuja();
-                    }
-                    continue;
-                }
-                if (t >= '0' && t <= '9') {
-                    char s[2];
-                    int idx = -1, i;
-                    s[0] = (char)t;
-                    s[1] = 0;
-                    for (i = 0; i < 20; i++)
-                        if (!u_strcmp(teclas[i], s)) idx = i;
-                    if (idx >= 0) tecla_pulsa(idx);
-                } else if (t == '+' || t == '-' || t == '*' || t == '/' ||
-                           t == '%') {
-                    if (t == '+') tecla_pulsa(13);
-                    else if (t == '-') tecla_pulsa(14);
-                    else if (t == '*') tecla_pulsa(8);
-                    else if (t == '/') tecla_pulsa(9);
-                    else tecla_pulsa(18);
-                } else if (t == 'v' || t == 'V') {
-                    tecla_pulsa(17);
-                } else if (t == 'n' || t == 'N') {
-                    tecla_pulsa(16);
-                } else if (t == 'e' || t == 'E') {
-                    tecla_pulsa(3);   /* CE */
-                } else if (t == 'c' || t == 'C') {
+    if (ug_abre(&v, srv, 340, 440, "calculadora")) return 98;
+    ug_edit(&v, 1);   /* ESC y TAB llegan a la app */
+    dibuja(&v);
+    for (;;) {
+        int t = ug_evento(&v, &ev, 1);
+        if (t == UG_EV_SALIR) return 0;
+        if (t == UG_EV_DRAW) {
+            dibuja(&v);
+        } else if (t == UG_EV_TECLA) {
+            int k = ev.tecla;
+            if (k == 'q' || k == 'Q' || k == 27) return 0;
+            if (error) {
+                if (k == 'c' || k == 'C') {
                     tecla_pulsa(4);
-                } else if (t == 13 || t == '=') {
-                    tecla_pulsa(19);
-                } else if (t == 8) {
-                    if (nent) {
-                        nent--;
-                        ent[nent] = 0;
-                    }
-                } else
-                    continue;
-                dibuja();
-            } else if (u_hay_raton()) {
-                unsigned int v[4];
-                int hov, bot;
-                u_raton(v);
-                bot = (int)v[2];
-                hov = tecla_en((int)v[0], (int)v[1]);
-                if (hov != hover) {
-                    hover = hov;
-                    dibuja();
+                    dibuja(&v);
                 }
-                if ((bot & 1) && !prev_bot && hov >= 0) {
-                    tecla_pulsa(hov);
-                    dibuja();
-                }
-                prev_bot = bot;
-            } else {
-                u_dormir(8);
+                continue;
             }
+            if (k >= '0' && k <= '9') {
+                char s[2];
+                int idx = -1, i;
+                s[0] = (char)k;
+                s[1] = 0;
+                for (i = 0; i < 20; i++)
+                    if (!u_strcmp(teclas[i], s)) idx = i;
+                if (idx >= 0) tecla_pulsa(idx);
+            } else if (k == '+') tecla_pulsa(13);
+            else if (k == '-') tecla_pulsa(14);
+            else if (k == '*') tecla_pulsa(8);
+            else if (k == '/') tecla_pulsa(9);
+            else if (k == '%') tecla_pulsa(18);
+            else if (k == 'v' || k == 'V') tecla_pulsa(17);
+            else if (k == 'n' || k == 'N') tecla_pulsa(16);
+            else if (k == 'e' || k == 'E') tecla_pulsa(3);
+            else if (k == 'c' || k == 'C') tecla_pulsa(4);
+            else if (k == 13 || k == '=') tecla_pulsa(19);
+            else if (k == 8) {
+                if (nent) {
+                    nent--;
+                    ent[nent] = 0;
+                }
+            } else
+                continue;
+            dibuja(&v);
+        } else if (t == UG_EV_RATON) {
+            int lx = ev.rx - v.x, ly = ev.ry - (v.y + UG_CHROME);
+            int hov = tecla_en(&v, lx, ly);
+            if (hov != hover) {
+                hover = hov;
+                dibuja(&v);
+            }
+            if (hov >= 0 && ug_clic(antes, ev.rbot)) {
+                tecla_pulsa(hov);
+                dibuja(&v);
+            }
+            antes = ev.rbot;
         }
     }
 }

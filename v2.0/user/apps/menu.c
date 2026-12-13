@@ -9,28 +9,27 @@ void __main(void) {
  * apps de ventana reciben el pid del servidor (lo busca en la
  * lista de procesos); las de texto van sin argumento. */
 
-#define NENT 10
+#define NENT 8
 
 static const char *nombres[NENT] = {
     "Terminal", "Explorador", "NetSurf", "Editor", "Calculadora",
-    "Reloj", "Paint", "Configura", "Sysinfo", "Salir"
+    "Configura", "Sysinfo", "Salir"
 };
 
 static const char *ayudas[NENT] = {
     "shell grafica de texto", "archivos con iconos",
     "webs con el motor propio", "edita archivos",
-    "cuentas con teclado", "hora del sistema",
-    "dibuja con flechas", "tema y sistema",
+    "cuentas con teclado y raton", "tema y sistema",
     "estado de la maquina", "vuelve a la terminal"
 };
 
 static const char *progs[NENT] = {
     "", "explorador", "netsurf", "editor", "calculadora",
-    "reloj", "paint32", "configura", "sysinfo", ""
+    "configura", "sysinfo", ""
 };
 
 /* 1 = necesita el pid del servidor de ventanas como argumento */
-static int pide_srv[NENT] = { 0, 1, 1, 1, 0, 0, 0, 1, 1, 0 };
+static int pide_srv[NENT] = { 0, 1, 1, 1, 1, 1, 1, 0 };
 
 static int sel = 0;
 static int ultimo_rc = -999;

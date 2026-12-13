@@ -20,7 +20,7 @@ static int pan_w = 800, pan_h = 600, area_h = 570;
 #define PANT_H (pan_h)
 #define AREA_H (area_h)
 #define CROMO_H 20
-#define NMENU 11
+#define NMENU 9
 
 typedef struct {
     int usado;
@@ -62,6 +62,10 @@ static int nuevo_marco = 0;
    evento repintaba el escritorio encima del hijo. Termina con MODAL 0
    del dueño o solo si el dueño muere. Como la shell en texto. */
 static int modal_pid = 0;
+/* v2.5: salida del escritorio solo pedida por IPC (comando consola
+ * de la terminal). ESC ya no termina el servidor: un ESC accidental
+ * dejaba al usuario en la shell de texto sin saber volver. */
+static int salir_pedido = 0;
 
 /* TICK (v2.1-p1): refresco periodico por ventana. El cliente pide
    "TICK s" (1-60 s; 0 cancela) y el servidor le manda DRAW al vencer.
@@ -372,11 +376,9 @@ static const char *menu_app(int i) {
     if (i == 2) return "netsurf";
     if (i == 3) return "editor";
     if (i == 4) return "calculadora";
-    if (i == 5) return "paint32";
-    if (i == 6) return "reloj";
-    if (i == 7) return "sysinfo";
-    if (i == 8) return "configura";
-    if (i == 9) return "apagar";
+    if (i == 5) return "sysinfo";
+    if (i == 6) return "configura";
+    if (i == 7) return "apagar";
     return "reiniciar";
 }
 
@@ -430,10 +432,9 @@ static void dibuja_menu(void) {
     for (i = 0; i < NMENU; i++) {
         int yy = y0 + CROMO_H + i * 26;
         /* menu_app: 0 terminal, 1 explorador, 2 netsurf, 3 editor,
-           4 calculadora, 5 paint, 6 reloj, 7 sysinfo, 8 configura,
-           9 apagar, 10 reiniciar -> iconos sig. */
-        static const int menu_ic[11] = { 1, 2, 43, 3, 44, 45, 46, 4, 5,
-                                         41, 42 };
+           4 calculadora, 5 sysinfo, 6 configura, 7 apagar,
+           8 reiniciar -> iconos sig. */
+        static const int menu_ic[9] = { 1, 2, 43, 3, 44, 4, 5, 41, 42 };
         int ic = menu_ic[i];
         if (i == menu_sel)
             u_rectangulo(2, yy, 220, 26, T_MENU_SEL);
@@ -895,6 +896,11 @@ static void espera_ack_h(int idx, int tope) {
                 /* VIDEO en espera: reencaja y pide reframe al salir. */
                 pantalla_recarga();
                 nuevo_marco = 1;
+                continue;
+            }
+            if (r >= 5 && b[0] == 'S' && b[1] == 'A' && b[2] == 'L' &&
+                b[3] == 'I') {
+                salir_pedido = 1;
                 continue;
             }
             /* MODAL tambien aqui: si llega en espera (el cliente lo manda
@@ -1692,6 +1698,15 @@ int main(void) {
     u_dormir(300);
     frame();
     for (;;) {
+        if (salir_pedido) {
+            int i;
+            for (i = 0; i < NVENT; i++) {
+                if (!vents[i].usado) continue;
+                u_ipc_enviar(vents[i].pid, "QUIT", 5);
+            }
+            u_print("servidor terminado\n");
+            return 0;
+        }
         if (u_ipc_hay() > 0) {
             int r = u_ipc_recibir(b, 64, &de);
             if (r < 0) continue;
@@ -1762,6 +1777,11 @@ int main(void) {
                    cambio, sin coste sostenido). */
                 asegura_propiedad();
                 u_presentar(0, 0, PANT_W, PANT_H);
+            } else if (r >= 5 && b[0] == 'S' && b[1] == 'A' &&
+                       b[2] == 'L' && b[3] == 'I') {
+                /* SALIR: el comando consola de la terminal pide
+                   terminar el escritorio (a la shell de texto). */
+                salir_pedido = 1;
             } else if (r >= 3 && b[0] == 'A' && b[1] == 'C' &&
                        b[2] == 'K') {
                 /* ACK tardio: la app pinto tarde (ya sin auto-present:
@@ -1807,19 +1827,13 @@ int main(void) {
                 } else if (foco_id >= 0 && vents[foco_id].usado &&
                            vents[foco_id].edit) {
                     /* v2.2: modo edicion (terminal): ESC llega a la app
-                       (cierra su selector / limpia linea). Salir del
-                       escritorio sigue con la X o sin ventanas en edicion. */
+                       (cierra su selector / limpia linea). */
                     tecla_a_foco(k);
-                } else {
-                    int i;
-                    for (i = 0; i < NVENT; i++) {
-                        if (!vents[i].usado) continue;
-                        u_ipc_enviar(vents[i].pid, "QUIT", 5);
-                    }
-                    for (i = 0; i < NVENT; i++) vents[i].usado = 0;
-                    u_print("servidor terminado\n");
-                    return 0;
                 }
+                /* v2.5: ESC sin menu ni edicion se ignora: salir del
+                   escritorio solo con el comando consola (terminal),
+                   para que un ESC accidental no deje al usuario en
+                   la shell de texto sin saber volver. */
             } else if (k == TEC_MENU_U) {
                 menu_abierto = !menu_abierto;
                 menu_sel = -1;

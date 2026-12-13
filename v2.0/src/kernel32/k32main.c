@@ -165,6 +165,7 @@ void kmain(void)
         proc_bloquea_ticks(irq_ticks() + 5);
     }
     cons_clear();
+    cons_puts("Shell de texto. Escribe escritorio para volver al escritorio.\n");
     shell();
     cons_puts("Fin de sesion. Puedes apagar la maquina.\n");
     for (;;) hlt();

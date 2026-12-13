@@ -382,7 +382,11 @@ def main():
     t_qemu0 = time.time()
     ser = "C:/Temp/ser_ftest.log"
     port = "5135"
-    cmds = ["{ESC}", "{WAIT:facil32:/>,30}", "dhcp",
+    # v2.5: salir del escritorio a la shell de texto SOLO por el
+    # comando consola de la terminal (ESC ya no termina el servidor):
+    # F1 abre el menu, Enter lanza la terminal, se escribe consola.
+    cmds = ["{K:f1}", "{DOWN}", "{RET}", "{SLEEP:3}", "consola",
+            "{WAIT:facil32:/>,30}", "dhcp",
             "{WAIT:retorno:,30}"]
     for t in tests:
         to = int(TIMEOUT.get(t, DFLT_TO))

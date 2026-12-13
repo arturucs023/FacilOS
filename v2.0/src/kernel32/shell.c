@@ -1,4 +1,5 @@
 #include "shell.h"
+#include "gfx.h"
 #include "libc.h"
 #include "cpu.h"
 #include "irq.h"
@@ -368,7 +369,7 @@ static void ayuda_cmd(const char *c) {
                   "renombrar_archivo buscar_texto editar_archivo borrar_archivo\n"
                   "borrar_carpeta donde_estoy limpiar eco fecha quien_soy\n"
                   "espacio_disco guardar historial teclado version ejecutar\n"
-                  "menu salir\n");
+                  "menu escritorio salir\n");
         return;
     }
     cons_puts("usa: comando [args] (sin ayuda detallada (v1.8))\n");
@@ -801,6 +802,32 @@ void shell(void) {
             if (!fs_disco_ok) { cons_puts("Sin disco de datos. Nada que guardar.\n"); continue; }
             if (fs_guardar()) cons_puts("Error al guardar.\n");
             else cons_puts("Guardado en disco.\n");
+        } else if (!libc_strcmp(cmd, "escritorio")) {
+            /* v2.5: vuelve al escritorio (servidor de ventanas).
+               Salir del escritorio a esta shell es solo con el
+               comando consola de la terminal; ESC ya no sale. */
+            char sargs[24];
+            int o = 0, ww = gfx_w(), hh = gfx_h(), t;
+            int vals[2];
+            if (ww < 640 || ww > 2048) ww = 800;
+            if (hh < 400 || hh > 2048) hh = 600;
+            vals[0] = ww;
+            vals[1] = hh;
+            for (t = 0; t < 2; t++) {
+                char rv[12];
+                int ri = 0, v = vals[t], j;
+                if (t) sargs[o++] = ' ';
+                if (!v) sargs[o++] = '0';
+                else {
+                    while (v && ri < 11) { rv[ri++] = (char)('0' + v % 10); v /= 10; }
+                    for (j = ri - 1; j >= 0 && o < 22; j--) sargs[o++] = rv[j];
+                }
+            }
+            sargs[o] = 0;
+            {
+                int rc = kern_ejecutar(0, "servidor", sargs);
+                if (rc < 0) cons_puts("El escritorio fallo.\n");
+            }
         } else if (!libc_strcmp(cmd, "menu")) {
             if (shell_anidada) {
                 cons_puts("Volviendo al menu...\n");

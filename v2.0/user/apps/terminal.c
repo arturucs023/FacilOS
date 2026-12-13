@@ -361,6 +361,10 @@ static const cmd_t CMDS[] = {
       "Comandos anteriores.",
       "Lista los comandos escritos en esta sesion.",
       "historial", "historial", 0, 0, 0, 0 },
+    { "consola", "sistema",
+      "Salir del escritorio a la shell de texto.",
+      "Termina el escritorio y deja la shell de texto (sin ventanas). Para volver al escritorio, escribe alli: escritorio.",
+      "consola", "consola", 0, 0, 0, 0 },
     { "eco", "sistema",
       "Repite un texto.",
       "Escribe los argumentos tal cual.",
@@ -1931,6 +1935,16 @@ static void op_renombrar(const cmd_t *c) {
 static void op_limpiar(const cmd_t *c) {
     (void)c;
     nlin = 0;
+}
+
+/* v2.5: salir del escritorio a la shell de texto, solo a peticion
+ * expresa (ESC ya no termina el servidor). La shell de texto
+ * recupera el escritorio con el comando escritorio. */
+static void op_consola(ug_win_t *v, const cmd_t *c) {
+    (void)c;
+    pon("Saliendo del escritorio a la shell de texto...");
+    pon("Para volver al escritorio, escribe: escritorio");
+    if (v && v->srv > 0) u_ipc_enviar(v->srv, "SALIR", 6);
 }
 
 static void op_info(const cmd_t *c, ug_win_t *v) {
@@ -4945,6 +4959,8 @@ static void ejecuta_uno(ug_win_t *v, const char *ln) {
         op_teclado(&CMDS[id]);
     } else if (!u_strcmp(cmd, "historial")) {
         op_historial(&CMDS[id]);
+    } else if (!u_strcmp(cmd, "consola")) {
+        op_consola(v, &CMDS[id]);
     } else if (!u_strcmp(cmd, "eco")) {
         op_eco(&CMDS[id]);
     } else if (!u_strcmp(cmd, "ejecutar")) {

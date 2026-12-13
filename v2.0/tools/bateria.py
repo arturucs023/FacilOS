@@ -43,7 +43,8 @@ if WITH_STUB:
         [sys.executable, str(BASE / "tools" / "http_stub.py"), "18080"])
     time.sleep(2)
 
-cmds = ["{ESC}", "{WAIT:facil32:/>,30}", "dhcp", "{WAIT:retorno:,30}"]
+cmds = ["{K:f1}", "{DOWN}", "{RET}", "{SLEEP:3}", "consola",
+        "{WAIT:facil32:/>,30}", "dhcp", "{WAIT:retorno:,30}"]
 for t in TESTS:
     cmds += ["ejecutar " + t,
              "{WAIT:retorno:,%d}" % int(TIMEOUT.get(t, DFLT_TO))]

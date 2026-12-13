@@ -1023,12 +1023,12 @@ static const char *vdir_nom[VDIR_N] = {
     "Sistema", "Red", "Pruebas", "Juegos"
 };
 static const char *vd_sis[] = {
-    "hola", "editor32", "visor32", "paint32", "benchmark32",
+    "hola", "editor32", "visor32", "benchmark32",
     "procesos32", "mem32", "servidor", "wdemo", "ugfx32",
     "terminal", "explorador", "sysinfo", "editor", "f32",
     "configura", "gbye", "planificador32", "contador32",
     "dormir32", "aislamiento32", "aisla32", "disco32", "menu",
-    "calculadora", "reloj"
+    "calculadora"
 };
 static const char *vd_red[] = {
     "netsurf", "t_red", "dhcp", "dns", "http", "https"
