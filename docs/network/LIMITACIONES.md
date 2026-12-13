@@ -4,18 +4,18 @@
   sin promiscuo externo. DNS lo da slirp (10.0.2.3); el eco ICMP
   externo depende de SLIRP (en estas pruebas responde; no se
   asume). LAN real exigiria puenteo o tap (fuera de F4).
-- UDP: carga encolable 512 B, TTL 64 fijo, 4 ligas x cola 4,
+- UDP: carga encolable 1472 B (v2.5), TTL 64 fijo, 6 ligas x cola 4,
   tabla llena desaloja la vacia mas antigua (-6 si todas tienen
   pendientes); sin broadcast dirigido ni fragmentacion.
-- DNS: A/IN solo IPv4; CNAME hasta 8 saltos; nombres
+- DNS: A/IN IPv4 (+PTR v2.5); CNAME hasta 8 saltos; nombres
   cacheables <=127 (mas largos resuelven sin cache); TTL tope
-  1 dia, TTL 0 no cachea; sin negativos (NXDOMAIN no se
-  guarda); sin DNSSEC/DoT/DoH/mDNS/PTR; respuestas UDP >512
+  1 dia, TTL 0 no cachea; negativas NXDOMAIN/NODATA cacheadas
+  60 s (v2.5); sin DNSSEC/DoT/DoH/mDNS; respuestas UDP >512
   solo via TCP (maximo operativo 4096); una pregunta por
   consulta; `guion` en borde y `_` se rechazan al armar
   (conservador F4); eco de pregunta exacto (fail-closed).
   Cache por proceso (muere con el); servidor/puerto forman
-  parte de la clave.
+  parte de la clave. PTR sin cache (v1).
 - ICMP solo eco (sin unreachable/time-exceeded ni reenvio; F6+).
   Contadores basales del KAT: `ICMP errores`=1, `UDP recibidos`
   =10 nada mas arrancar.

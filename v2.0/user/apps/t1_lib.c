@@ -195,6 +195,46 @@ static void t_tiempo(void) {
     ok(r == 0 && dt >= 5 && dt <= 600, "dormir-rango");
 }
 
+/* v2.5: codec PTR puro (armar tipo 12 + leer respuesta fabricada). */
+static void t_dns(void) {
+    unsigned char preg[300], resp[300];
+    char nom[256];
+    unsigned int ttl = 0;
+    int rc = -1, i, np, nl;
+    u_print("dns...\n");
+    np = u_dns_armar_tipo("4.3.2.1.in-addr.arpa", 0x1234, preg,
+                          (int)sizeof(preg), 12);
+    ok(np > 12 && preg[np - 4] == 0 && preg[np - 3] == 12 &&
+       preg[np - 2] == 0 && preg[np - 1] == 1, "dns-armar-ptr");
+    /* respuesta: eco de la pregunta + 1 PTR (puntero C00C) */
+    for (i = 0; i < np; i++) resp[i] = preg[i];
+    resp[2] = 0x81;   /* QR + RD */
+    resp[3] = 0x80;   /* RA */
+    resp[7] = 1;      /* ANCOUNT */
+    nl = np;
+    resp[nl++] = 0xC0; resp[nl++] = 0x0C;
+    resp[nl++] = 0; resp[nl++] = 12;    /* tipo PTR */
+    resp[nl++] = 0; resp[nl++] = 1;     /* clase IN */
+    resp[nl++] = 0; resp[nl++] = 0; resp[nl++] = 0; resp[nl++] = 120;
+    resp[nl++] = 0; resp[nl++] = 16;    /* RDLEN */
+    resp[nl++] = 4; resp[nl++] = 'h'; resp[nl++] = 'o';
+    resp[nl++] = 's'; resp[nl++] = 't';
+    resp[nl++] = 4; resp[nl++] = 's'; resp[nl++] = 't';
+    resp[nl++] = 'u'; resp[nl++] = 'b';
+    resp[nl++] = 4; resp[nl++] = 't'; resp[nl++] = 'e';
+    resp[nl++] = 's'; resp[nl++] = 't';
+    resp[nl++] = 0;
+    ok(u_dns_leer_ptr(resp, nl, 0x1234, preg, np, nom, (int)sizeof(nom),
+                      &ttl, &rc) == 1 &&
+       !u_strcmp(nom, "host.stub.test") && ttl == 120 && rc == 0,
+       "dns-leer-ptr");
+    ok(u_dns_leer_ptr(resp, nl, 0x9999, preg, np, nom, (int)sizeof(nom),
+                      &ttl, &rc) == -2, "dns-leer-ptr-xid");
+    resp[7] = 0;   /* ANCOUNT 0: NODATA */
+    ok(u_dns_leer_ptr(resp, np, 0x1234, preg, np, nom, (int)sizeof(nom),
+                      &ttl, &rc) == 0, "dns-leer-ptr-vacio");
+}
+
 int main(void) {
     u_print("t1_lib v1.6\n");
     t_cadenas();
@@ -202,6 +242,7 @@ int main(void) {
     t_memoria();
     t_ficheros();
     t_tiempo();
+    t_dns();
     u_printf("t1: %d pruebas %d fallos\n", pruebas, fallos);
     return fallos > 99 ? 99 : fallos;
 }

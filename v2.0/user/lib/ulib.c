@@ -801,12 +801,13 @@ static int dns_es_ldh(char c) {
            (c >= '0' && c <= '9') || c == '-';
 }
 
-/* Arma consulta A/IN con RD. Devuelve long o negativo (-1 args,
-   -2 dominio invalido, -3 sin sitio). */
-int u_dns_armar(const char *dom, unsigned short xid,
-                unsigned char *sal, int max) {
+/* Arma consulta del tipo dado (1=A) con RD. Devuelve long o
+   negativo (-1 args, -2 dominio invalido, -3 sin sitio). */
+int u_dns_armar_tipo(const char *dom, unsigned short xid,
+                     unsigned char *sal, int max, int qtype) {
     int l, i = 0, ini = 0, t = 12;
     if (!dom || !sal || max < 12 + 1 + 4 + 4) return -1;
+    if (qtype < 1 || qtype > 255) return -1;
     l = u_strlen(dom);
     if (l < 1 || l > 253) return -2;
     if (dom[l - 1] == '.') l--;   /* punto final opcional */
@@ -825,9 +826,9 @@ int u_dns_armar(const char *dom, unsigned short xid,
         i++;
     }
     if (t + 5 > max) return -3;
-    sal[t++] = 0;
-    sal[t++] = 0;
-    sal[t++] = 1;   /* A */
+    sal[t++] = 0;   /* fin del nombre */
+    sal[t++] = (unsigned char)((qtype >> 8) & 0xFF);
+    sal[t++] = (unsigned char)(qtype & 0xFF);   /* tipo */
     sal[t++] = 0;
     sal[t++] = 1;   /* IN */
     sal[0] = (unsigned char)((xid >> 8) & 0xFFu);
@@ -843,6 +844,12 @@ int u_dns_armar(const char *dom, unsigned short xid,
     sal[10] = 0;
     sal[11] = 0;
     return t;
+}
+
+/* Consulta A/IN (envoltorio historico). */
+int u_dns_armar(const char *dom, unsigned short xid,
+                unsigned char *sal, int max) {
+    return u_dns_armar_tipo(dom, xid, sal, max, 1);
 }
 
 /* Salta un nombre (etiquetas o punteros) con validacion estricta.
@@ -922,20 +929,25 @@ static int dns_expande(const unsigned char *m, int n, int o,
    Devuelve #A o negativo (-1 malformada, -2 no es nuestra,
    -4 truncada TC). */
 static char dc_cn[8][256];   /* F6-D: destinos CNAME del mensaje */
-int u_dns_leer2(const unsigned char *m, int n, unsigned short xid,
-                const unsigned char *preg, int npreg,
-                unsigned int *ips, unsigned int *ttls, int maxips,
-                int *rcode, char *cname, int cnmax,
-                unsigned int *cttl) {
+/* Nucleo: modo_ptr=0 extrae A (comportamiento F6-D); modo_ptr=1
+ * extrae el primer PTR cuyo NAME es la pregunta a ptrnom/ptrttl. */
+static int dns_lee_gen(const unsigned char *m, int n, unsigned short xid,
+                       const unsigned char *preg, int npreg,
+                       unsigned int *ips, unsigned int *ttls, int maxips,
+                       int *rcode, char *cname, int cnmax,
+                       unsigned int *cttl, int modo_ptr,
+                       char *ptrnom, int ptrcap,
+                       unsigned int *ptrttl) {
     int band, qd, an, ns, ar, o, qfin, i, hall = 0, ncn = 0;
     char qnom[256];
     unsigned int cn_ttl = 0;
     int k;
     if (cname && cnmax > 0) cname[0] = 0;
     if (cttl) *cttl = 0;
+    if (ptrttl) *ptrttl = 0;
     if (rcode) *rcode = -1;
-    if (!m || n < 12 || !preg || npreg < 12 + 1 + 4 || !ips ||
-        maxips < 1)
+    if (!m || n < 12 || !preg || npreg < 12 + 1 + 4 ||
+        (!modo_ptr && (!ips || maxips < 1)))
         return -1;
     if (((m[0] << 8) | m[1]) != xid) return -2;
     band = (m[2] << 8) | m[3];
@@ -974,7 +986,7 @@ int u_dns_leer2(const unsigned char *m, int n, unsigned short xid,
             rdlen = (m[p + 8] << 8) | m[p + 9];
             p += 10;
             if (p + rdlen > n) return -1;
-            if (tipo == 5 && clase == 1 && ncn < 8) {
+            if (!modo_ptr && tipo == 5 && clase == 1 && ncn < 8) {
                 char tgt[256];
                 if (!dns_salta(m, n, p, &sig) && sig <= p + rdlen &&
                     dns_expande(m, n, p, tgt,
@@ -995,7 +1007,7 @@ int u_dns_leer2(const unsigned char *m, int n, unsigned short xid,
         int tipo, clase, rdlen, onom = o;
         unsigned int ttl;
         char tnom[256];
-        int j, vale = 0;
+        int j, vale = 0, sig;
         if (dns_salta(m, n, o, &o)) return -1;
         if (o + 10 > n) return -1;
         tipo = (m[o] << 8) | m[o + 1];
@@ -1006,7 +1018,25 @@ int u_dns_leer2(const unsigned char *m, int n, unsigned short xid,
         rdlen = (m[o + 8] << 8) | m[o + 9];
         o += 10;
         if (o + rdlen > n) return -1;
-        if (tipo == 1 && clase == 1 && rdlen == 4) {
+        if (modo_ptr && tipo == 12 && clase == 1 && !hall) {
+            if (dns_expande(m, n, onom, tnom,
+                            (int)sizeof(tnom)) > 0 &&
+                !u_strcmp(tnom, qnom)) {
+                char tgt[256];
+                if (!dns_salta(m, n, o, &sig) && sig <= o + rdlen &&
+                    dns_expande(m, n, o, tgt,
+                                (int)sizeof(tgt)) > 0) {
+                    int q;
+                    if (ptrnom && ptrcap > 0) {
+                        for (q = 0; tgt[q] && q + 1 < ptrcap; q++)
+                            ptrnom[q] = tgt[q];
+                        ptrnom[q] = 0;
+                    }
+                    if (ptrttl) *ptrttl = ttl;
+                    hall = 1;
+                }
+            }
+        } else if (tipo == 1 && clase == 1 && rdlen == 4) {
             if (dns_expande(m, n, onom, tnom,
                             (int)sizeof(tnom)) > 0) {
                 if (!u_strcmp(tnom, qnom)) vale = 1;
@@ -1050,6 +1080,25 @@ int u_dns_leer2(const unsigned char *m, int n, unsigned short xid,
     return hall;
 }
 
+int u_dns_leer2(const unsigned char *m, int n, unsigned short xid,
+                const unsigned char *preg, int npreg,
+                unsigned int *ips, unsigned int *ttls, int maxips,
+                int *rcode, char *cname, int cnmax,
+                unsigned int *cttl) {
+    return dns_lee_gen(m, n, xid, preg, npreg, ips, ttls, maxips,
+                       rcode, cname, cnmax, cttl, 0, 0, 0, 0);
+}
+
+/* v2.5: lee el primer PTR de la respuesta (NAME == pregunta).
+ * Devuelve 1 si hay, 0 si no, o los mismos negativos que leer2. */
+int u_dns_leer_ptr(const unsigned char *m, int n, unsigned short xid,
+                   const unsigned char *preg, int npreg,
+                   char *nombre, int cap, unsigned int *ttl,
+                   int *rcode) {
+    return dns_lee_gen(m, n, xid, preg, npreg, 0, 0, 0, rcode,
+                       0, 0, 0, 1, nombre, cap, ttl);
+}
+
 int u_dns_leer(const unsigned char *m, int n, unsigned short xid,
                const unsigned char *preg, int npreg,
                unsigned int *ips, unsigned int *ttls, int maxips,
@@ -1063,6 +1112,7 @@ int u_dns_leer(const unsigned char *m, int n, unsigned short xid,
 #define DNS_CMAX 32          /* entradas */
 #define DNS_CNAM 128         /* nombre cacheable (mas largo: sin cache) */
 #define DNS_TTL_MAX 86400u   /* tope de TTL almacenable (1 dia) */
+#define DNS_TTL_NEG 60u      /* v2.5: TTL de respuestas negativas */
 #define DNS_TCP_MAX 4096     /* mensaje DNS/TCP maximo operativo */
 #define DNS_SALTOS 8         /* CNAME seguidos como maximo */
 
@@ -1074,6 +1124,7 @@ static struct {
     unsigned int ins;    /* tick de insercion */
     unsigned int srv;
     unsigned short pto;
+    int neg;                 /* v2.5: 0 positiva, 3 NXDOMAIN, 8 NODATA */
     int valido;
 } dc_cache[DNS_CMAX];
 static unsigned int dc_vict = 0;
@@ -1104,7 +1155,7 @@ static void dns_min(char *d, const char *s) {
 
 static int dns_cache_halla(const char *nom, unsigned int srv,
                            unsigned short pto, unsigned int *ip,
-                           int *n, unsigned int *ttl) {
+                           int *n, unsigned int *ttl, int *neg) {
     char k[DNS_CNAM];
     unsigned int ahora = dns_ahora();
     int i, l = u_strlen(nom);
@@ -1120,6 +1171,12 @@ static int dns_cache_halla(const char *nom, unsigned int srv,
             dc_cache[i].valido = 0;
             continue;
         }
+        if (neg) *neg = dc_cache[i].neg;
+        if (dc_cache[i].neg) {   /* respuesta negativa cacheada */
+            *n = 0;
+            *ttl = dc_cache[i].ttl;
+            return 1;
+        }
         for (l = 0; l < dc_cache[i].n && l < 8; l++)
             ip[l] = dc_cache[i].ip[l];
         *n = dc_cache[i].n;
@@ -1129,16 +1186,17 @@ static int dns_cache_halla(const char *nom, unsigned int srv,
     return 0;
 }
 
-static void dns_cache_pon(const char *nom, unsigned int srv,
-                          unsigned short pto, const unsigned int *ip,
-                          int n, unsigned int ttl) {
+static void dns_cache_pon_int(const char *nom, unsigned int srv,
+                              unsigned short pto, const unsigned int *ip,
+                              int n, unsigned int ttl, int neg) {
     char k[DNS_CNAM];
     unsigned int ahora = dns_ahora();
     int i, v = -1, l;
     if (!ttl) return;   /* TTL 0: no cacheable */
     if (ttl > DNS_TTL_MAX) ttl = DNS_TTL_MAX;
     if (u_strlen(nom) < 1 || u_strlen(nom) >= DNS_CNAM) return;
-    if (n < 1) return;
+    if (n < 0 || (!neg && n < 1)) return;
+    if (!neg && !ip) return;
     if (n > 8) n = 8;
     dns_min(k, nom);
     for (i = 0; i < DNS_CMAX; i++) {
@@ -1169,7 +1227,20 @@ static void dns_cache_pon(const char *nom, unsigned int srv,
     dc_cache[v].ins = ahora;
     dc_cache[v].srv = srv;
     dc_cache[v].pto = pto;
+    dc_cache[v].neg = neg;
     dc_cache[v].valido = 1;
+}
+
+static void dns_cache_pon(const char *nom, unsigned int srv,
+                          unsigned short pto, const unsigned int *ip,
+                          int n, unsigned int ttl) {
+    dns_cache_pon_int(nom, srv, pto, ip, n, ttl, 0);
+}
+
+/* v2.5: negativa (3 NXDOMAIN, 8 NODATA) con TTL propio corto. */
+static void dns_cache_pon_neg(const char *nom, unsigned int srv,
+                              unsigned short pto, int cod) {
+    dns_cache_pon_int(nom, srv, pto, 0, 0, DNS_TTL_NEG, cod);
 }
 
 void u_dns_cache_limpiar(void) {
@@ -1261,7 +1332,7 @@ static int dns_tcp_xchg(unsigned int srv, unsigned short pto,
    TCP si TC. Sin recursion; todo acotado. */
 static int dns_sport = 0;   /* F6-D: una liga por proceso */
 static unsigned char dns_q[300];
-static unsigned char dns_ru[8 + 512];
+static unsigned char dns_ru[8 + 1472];
 static char dns_vis[DNS_SALTOS][256];
 
 int u_dns_resuelve3(const char *dom, unsigned int servidor,
@@ -1308,11 +1379,28 @@ int u_dns_resuelve3(const char *dom, unsigned int servidor,
         /* 1. Cache (nombre + servidor + puerto). */
         {
             unsigned int cip[8];
-            int cn2 = 0;
+            int cn2 = 0, cneg = 0;
             unsigned int cttl2 = 0;
             if (dns_cache_halla(actual, srv, pto, cip, &cn2,
-                                &cttl2) &&
-                cn2 > 0) {
+                                &cttl2, &cneg)) {
+                if (cneg == 3) {   /* negativa viva: ni red */
+                    r->rc = 3;
+                    r->rcode = 3;
+                    r->saltos = saltos;
+                    r->via_tcp = via_tcp;
+                    r->de_cache = 1;
+                    return -3;
+                }
+                if (cneg == 8) {
+                    r->rc = 4;
+                    r->rcode = 0;
+                    r->saltos = saltos;
+                    r->via_tcp = via_tcp;
+                    r->de_cache = 1;
+                    return -8;
+                }
+            }
+            if (cn2 > 0) {
                 r->ip = cip[0];
                 r->ttl = cttl2;
                 r->rc = 0;
@@ -1400,8 +1488,9 @@ int u_dns_resuelve3(const char *dom, unsigned int servidor,
         }
         r->rcode = rc;
         if (rc == 3) {
+            dns_cache_pon_neg(actual, srv, pto, 3);
             r->rc = 3;
-            return -3;   /* NXDOMAIN: no se reintenta ni cachea */
+            return -3;   /* NXDOMAIN: cacheado negativo, sin reintento */
         }
         if (rc) {
             r->rc = 4;
@@ -1436,6 +1525,7 @@ int u_dns_resuelve3(const char *dom, unsigned int servidor,
         }
         /* k == 0: sin A. */
         if (!cn[0]) {
+            dns_cache_pon_neg(actual, srv, pto, 8);
             r->rc = 4;
             return -8;   /* NODATA */
         }
@@ -1499,6 +1589,126 @@ int u_dns_resuelve(const char *dom, unsigned int servidor,
     if (ip) *ip = r.ip;
     if (ttl) *ttl = r.ttl;
     return 0;
+}
+
+/* v2.5: resolucion inversa (PTR). ip maskada con servidor (0 =
+ * configurado) y puerto (0 = 53). Sin cache (v1). Devuelve 0 =
+ * nombre en `nombre`; -3 NXDOMAIN, -8 sin PTR, -4 error DNS,
+ * -5 timeout/red, -6 TCP fallo, -1/-2 args. */
+int u_dns_resuelve_ptr(unsigned int ip, unsigned int servidor,
+                       unsigned short puerto, char *nombre, int cap,
+                       unsigned int espera_ms, unsigned int *ttl) {
+    char rev[48];
+    unsigned int srv = servidor, fin;
+    unsigned short pto = puerto;
+    int intento, k = -5, rc = -1;
+    if (!nombre || cap < 2) return -1;
+    nombre[0] = 0;
+    if (ttl) *ttl = 0;
+    if (!pto) pto = 53;
+    if (!espera_ms) espera_ms = 15000;
+    if (espera_ms > 60000) espera_ms = 60000;
+    /* d.c.b.a.in-addr.arpa (primer octeto en el byte bajo) */
+    {
+        int t = 0, oo;
+        for (oo = 3; oo >= 0; oo--) {
+            unsigned int a = (ip >> (oo * 8)) & 0xFFu;
+            char nb[8];
+            int q = 0;
+            u_utoa(a, nb, 10);
+            while (nb[q] && t < 44) rev[t++] = nb[q++];
+            if (oo) rev[t++] = '.';
+        }
+        {
+            const char *suf = ".in-addr.arpa";
+            int q = 0;
+            while (suf[q] && t < 47) rev[t++] = suf[q++];
+        }
+        rev[t] = 0;
+    }
+    if (!srv) {
+        int j, inten, okcfg = 0;
+        red_cfg_t cfg;
+        for (inten = 0; inten < 8 && !okcfg; inten++) {
+            for (j = 0; j < 16; j++) ((unsigned char *)&cfg)[j] = 0;
+            if (!u_red_configurar_leer(&cfg) && cfg.dns) okcfg = 1;
+            else u_dormir(120);
+        }
+        if (!okcfg) return -5;
+        srv = cfg.dns;
+    }
+    fin = dns_ahora() + espera_ms / 10u;
+    if (dns_sport <= 0) {
+        int sp = u_red_udp_ligar(0);
+        if (sp <= 0) return -5;
+        dns_sport = sp;
+    }
+    for (intento = 0; intento < 3; intento++) {
+        unsigned short xid;
+        int npreg;
+        unsigned int fat, pttl = 0;
+        red_udp_envio_t e;
+        red_udp_peticion_t pet;
+        if ((int)(dns_ahora() - fin) >= 0) return -5;
+        xid = (unsigned short)(((unsigned int)u_mi_pid() * 7919u +
+                                dns_ahora() +
+                                (unsigned int)(intento + 7) * 131u) &
+                               0xFFFFu);
+        npreg = u_dns_armar_tipo(rev, xid, dns_q, (int)sizeof(dns_q), 12);
+        if (npreg < 0) return -2;
+        e.ip = srv;
+        e.dpuerto = pto;
+        e.spuerto = (unsigned short)dns_sport;
+        if (u_red_udp_enviar(&e, dns_q, npreg) < 0) return -5;
+        {
+            int rest = (int)(fin - dns_ahora());
+            fat = dns_ahora() + (rest < 0 ? 0u
+                                          : ((unsigned int)rest < 300u
+                                                 ? (unsigned int)rest
+                                                 : 300u));
+        }
+        k = -5;
+        for (;;) {
+            int rr;
+            if ((int)(dns_ahora() - fat) >= 0) break;
+            if ((int)(dns_ahora() - fin) >= 0) return -5;
+            pet.puerto = dns_sport;
+            pet.espera = 100;
+            rr = u_red_udp_recibir(&pet, dns_ru, (int)sizeof(dns_ru));
+            if (rr < 0) return -5;
+            if (!rr) continue;
+            k = u_dns_leer_ptr(dns_ru + 8, rr - 8, xid, dns_q, npreg,
+                               nombre, cap, &pttl, &rc);
+            if (ttl) *ttl = pttl;
+            if (k == -2 || k == -1) continue;
+            break;
+        }
+        if (k == -4) {
+            int npreg2 = u_dns_armar_tipo(rev, 0x1234, dns_q,
+                                          (int)sizeof(dns_q), 12);
+            int ml;
+            if (npreg2 < 0) return -2;
+            ml = dns_tcp_xchg(srv, pto, dns_q, npreg2, fin);
+            if (ml < 0) return -6;
+            k = u_dns_leer_ptr(dns_tm, ml, 0x1234, dns_q, npreg2,
+                               nombre, cap, &pttl, &rc);
+            if (ttl) *ttl = pttl;
+            if (k == -4 || k == -2 || k == -1) return -6;
+            break;
+        }
+        if (k == -2 || k == -1) continue;
+        break;
+    }
+    if (k == -5) return -5;
+    if (rc == 3) return -3;
+    if (rc) return -4;
+    if (k == 1 && nombre[0]) return 0;
+    return -8;
+}
+
+int u_dns_ptr(unsigned int ip, unsigned int servidor,
+              char *nombre, int cap) {
+    return u_dns_resuelve_ptr(ip, servidor, 0, nombre, cap, 15000, 0);
 }
 
 const char *u_estado_nombre(int e) {

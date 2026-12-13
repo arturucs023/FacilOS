@@ -8,8 +8,10 @@
 
 #define UDP_CAB 8
 #define UDP_TX_MAX 1472     /* carga util maxima de envio (1500-20-8) */
-#define UDP_COLA_DATOS 512  /* carga util maxima encolable (DNS cabe) */
-#define UDP_LIGAS 4         /* ligas simultaneas */
+#define UDP_COLA_DATOS 1472 /* carga util maxima encolable (v2.5: antes
+                               512; cabe un datagrama IP entero menos
+                               cabeceras: DNS grande sin truncar) */
+#define UDP_LIGAS 6         /* ligas simultaneas (v2.5: antes 4) */
 #define UDP_COLA 4          /* datagramas pendientes por liga */
 #define UDP_EFEM_INI 49152  /* puertos efimeros: 49152..65535 */
 

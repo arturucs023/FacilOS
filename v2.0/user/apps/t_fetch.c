@@ -70,6 +70,31 @@ static void prueba_https(void) {
          "https-eco");
 }
 
+/* v2.5: DNS contra el stub UDP (53535): NXDOMAIN/NODATA cacheados
+ * (segunda vez de_cache, sin red), positiva y PTR. */
+static void prueba_dns(void) {
+    u_dns_res_t r;
+    char nom[256];
+    unsigned int srv = 10u | (2u << 16) | (2u << 24);   /* 10.0.2.2 */
+    int k;
+    u_print("t_fetch: dns...\n");
+    k = u_dns_resuelve3("nx.test", srv, 53535, &r, 5000);
+    t_ok(k == -3, "dns-nx");
+    k = u_dns_resuelve3("nx.test", srv, 53535, &r, 5000);
+    t_ok(k == -3 && r.de_cache, "dns-negcache");
+    k = u_dns_resuelve3("vacia.test", srv, 53535, &r, 5000);
+    t_ok(k == -8, "dns-nodata");
+    k = u_dns_resuelve3("vacia.test", srv, 53535, &r, 5000);
+    t_ok(k == -8 && r.de_cache, "dns-nodata-cache");
+    k = u_dns_resuelve3("buena.test", srv, 53535, &r, 5000);
+    t_ok(k == 0 &&
+         r.ip == (93u | (184u << 8) | (216u << 16) | (34u << 24)),
+         "dns-buena");
+    k = u_dns_resuelve_ptr(r.ip, srv, 53535, nom, (int)sizeof(nom),
+                           5000, 0);
+    t_ok(k == 0 && !u_strcmp(nom, "host.stub.test"), "dns-ptr");
+}
+
 static void prueba_errores(void) {
     nsfetch_res_t r;
     u_print("t_fetch: errores...\n");
@@ -84,6 +109,7 @@ int main(void) {
     prueba_http();
     prueba_redir();
     prueba_https();
+    prueba_dns();
     prueba_errores();
     {
         char nb[12];

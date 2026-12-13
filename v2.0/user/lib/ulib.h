@@ -329,6 +329,14 @@ int u_dns_leer(const unsigned char *m, int n, unsigned short xid,
                const unsigned char *preg, int npreg,
                unsigned int *ips, unsigned int *ttls, int maxips,
                int *rcode);
+/* v2.5: consulta de cualquier tipo (1=A, 12=PTR...) y lectura PTR.
+   leer_ptr devuelve 1 si hay PTR para la pregunta, 0 si no. */
+int u_dns_armar_tipo(const char *dom, unsigned short xid,
+                     unsigned char *sal, int max, int qtype);
+int u_dns_leer_ptr(const unsigned char *m, int n, unsigned short xid,
+                   const unsigned char *preg, int npreg,
+                   char *nombre, int cap, unsigned int *ttl,
+                   int *rcode);
 /* F6-D: lectura ampliada. Ademas de lo de u_dns_leer: valida que
    los A pertenezcan a la pregunta o a la cadena CNAME del mismo
    mensaje; si hay CNAME y ningun A, expande el primer destino a
@@ -363,6 +371,14 @@ int u_dns_resuelve3(const char *dom, unsigned int servidor,
                     unsigned int espera_ms);
 int u_dns_resuelve(const char *dom, unsigned int servidor,
                    unsigned int *ip, unsigned int *ttl);
+/* v2.5: resolucion inversa PTR (sin cache). Devuelve 0 con el
+   nombre en `nombre`, o negativo (-3 NXDOMAIN, -8 sin PTR,
+   -4 error DNS, -5 timeout/red, -6 TCP, -1/-2 args). */
+int u_dns_resuelve_ptr(unsigned int ip, unsigned int servidor,
+                       unsigned short puerto, char *nombre, int cap,
+                       unsigned int espera_ms, unsigned int *ttl);
+int u_dns_ptr(unsigned int ip, unsigned int servidor,
+              char *nombre, int cap);
 /* F6-D: cache (por proceso). n = entradas validas; limpiar la
    vacia. cache_viva es el predicado puro (para pruebas). */
 void u_dns_cache_limpiar(void);

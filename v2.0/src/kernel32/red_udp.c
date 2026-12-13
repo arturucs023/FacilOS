@@ -439,17 +439,22 @@ void red_udp_kat(void) {
     if (red_udp_sacar(61000, 9999, 0, 0, sal, sizeof(sal)) != 0) ok = 0;
     red_udp_contadores(0, &e1);
     /* 4. Desalojo: tabla llena con pendientes no se toca. */
-    if (red_udp_ligar(61001, 9999) != 61001) ok = 0;
-    if (red_udp_ligar(61002, 9999) != 61002) ok = 0;
-    if (red_udp_ligar(61003, 9999) != 61003) ok = 0;
+    for (i = 1; i < UDP_LIGAS; i++) {
+        if (red_udp_ligar((uint16_t)(61000 + i), 9999) !=
+            (uint16_t)(61000 + i))
+            ok = 0;
+    }
     for (i = 0; i < UDP_LIGAS; i++) {
         arma_udp(m, 0x0202000Au, 53, (uint16_t)(61000 + i), carga, 4,
                  0, 0, 0);
         red_udp_entrada(m, 14 + 20 + 8 + 4);
     }
-    if (red_udp_ligar(61004, 9999) != -6) ok = 0;  /* todas ocupadas */
+    if (red_udp_ligar((uint16_t)(61000 + UDP_LIGAS), 9999) != -6)
+        ok = 0;  /* todas ocupadas */
     red_udp_sacar(61000, 9999, 0, 0, sal, sizeof(sal));
-    if (red_udp_ligar(61004, 9999) != 61004) ok = 0;  /* vacia: entra */
+    if (red_udp_ligar((uint16_t)(61000 + UDP_LIGAS), 9999) !=
+        (uint16_t)(61000 + UDP_LIGAS))
+        ok = 0;  /* vacia: entra (desaloja 61000) */
     if (red_udp_sacar(61000, 9999, 0, 0, sal, sizeof(sal)) != -2) ok = 0;
     /* limpieza del KAT */
     red_udp_limpia_proceso(9999);

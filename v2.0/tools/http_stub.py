@@ -968,12 +968,81 @@ def atiende(cn):
             pass
 
 
+def _dns_atiene():
+    # v2.5: stub DNS UDP minimo para los KAT de t_fetch (cache
+    # negativa y PTR). Escucha en 127.0.0.1:53535; el invitado llega
+    # via 10.0.2.2 (red user de QEMU). Nombres:
+    #   buena.test -> A 93.184.216.34 (TTL 300)
+    #   nx.test    -> NXDOMAIN
+    #   vacia.test -> NODATA (rcode 0, sin respuestas)
+    #   *.in-addr.arpa -> PTR host.stub.test (TTL 120)
+    #   cualquier otro -> NXDOMAIN
+    import struct as _st
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        s.bind(("127.0.0.1", 53535))
+    except OSError:
+        return
+    print("dns-stub: escuchando UDP 127.0.0.1:53535", flush=True)
+    while True:
+        try:
+            data, addr = s.recvfrom(2048)
+        except OSError:
+            continue
+        try:
+            if len(data) < 12:
+                continue
+            xid = data[0:2]
+            rd = data[2] & 0x01
+            pos = 12
+            labels = []
+            while pos < len(data) and data[pos]:
+                ln = data[pos]
+                labels.append(data[pos + 1:pos + 1 + ln].decode("latin1"))
+                pos += 1 + ln
+            qend = pos + 5
+            if qend > len(data):
+                continue
+            name = ".".join(labels).lower()
+            question = data[12:qend]
+            qtype = _st.unpack(">H", data[qend - 4:qend - 2])[0]
+            answers = b""
+            rcode = 0
+            if name == "buena.test" and qtype == 1:
+                answers = (b"\xc0\x0c" + _st.pack(">HHIH", 1, 1, 300, 4) +
+                           bytes([93, 184, 216, 34]))
+            elif name == "nx.test":
+                rcode = 3
+            elif name == "vacia.test":
+                pass
+            elif name.endswith(".in-addr.arpa") and qtype == 12:
+                tgt = b""
+                for lb in ("host", "stub", "test"):
+                    tgt += bytes([len(lb)]) + lb.encode()
+                tgt += b"\x00"
+                answers = (b"\xc0\x0c" +
+                           _st.pack(">HHIH", 12, 1, 120, len(tgt)) + tgt)
+            else:
+                rcode = 3
+            flags = 0x8000 | (rd << 8) | 0x0080 | rcode
+            an = 1 if answers else 0
+            resp = (xid + _st.pack(">HHHHH", flags, 1, an, 0, 0) +
+                    question + answers)
+            s.sendto(resp, addr)
+            print("dns-stub: %s tipo=%d -> rcode=%d an=%d" %
+                  (name, qtype, rcode, an), flush=True)
+        except Exception:
+            continue
+
+
 def main():
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(("127.0.0.1", PORT))
     s.listen(8)
     print("http-stub: escuchando en 127.0.0.1:%d" % PORT, flush=True)
+    threading.Thread(target=_dns_atiene, daemon=True).start()
     while True:
         try:
             cn, _ = s.accept()
