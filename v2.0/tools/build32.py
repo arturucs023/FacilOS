@@ -534,7 +534,7 @@ def haz_programa(nom, primero, fuentes=None, ver=2, con_ulib=False,
                  base, str(_datos_img), nom, str(BLD / nom)])
 
 
-_programas = ["hola", "editor32", "visor32", "paint32", "benchmark32"]
+_programas = ["hola", "editor32", "benchmark32"]
 for _i, _nom in enumerate(_programas):
     haz_programa(_nom, _i == 0, al_disco=(WANT_DISK))
 _apps3 = [
@@ -556,6 +556,8 @@ _apps3 = [
     ("explorador", ["explorador.c"], True, True),
     ("sysinfo", ["sysinfo.c"], True, True),
     ("editor", ["editor.c"], True, True),
+    ("paint32", ["paint32.c"], True, True),
+    ("visor32", ["visor32.c"], True),
     ("f32", ["f32.c"], True),
     ("configura", ["configura.c"], True, True),
     ("gbye", ["gbye.c"], True),

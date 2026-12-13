@@ -13,7 +13,7 @@ Intérprete Ring3 de lenguaje propio en castellano (F32 Lang v0.1), ejecutable d
 - Documentar solo lo implementado.
 
 ## C. Decisiones de lenguaje
-Tipos v0.1: entero (32 bit, wrap definido vía `unsigned` intermedio), cadena (tope 512), booleano. Sin decimales (futura coma fija). Sin conversiones implícitas; condiciones booleanas estrictas. Funciones nivel superior `funcion nombre(a,b)`, llamada `nombre(args)`, `retornar`; sin retorno explícito devuelve `0`; recursión tope 64. `no a == b` ≡ `no (a == b)`.
+Tipos v0.1: entero (32 bit, wrap definido vía `unsigned` intermedio), cadena (tope 512), booleano. Sin conversiones implícitas (salvo la promoción entera↔decimal de v0.3, ver decimales.md); condiciones booleanas estrictas. Funciones nivel superior `funcion nombre(a,b)`, llamada `nombre(args)`, `retornar`; sin retorno explícito devuelve `0`; recursión tope 64. `no a == b` ≡ `no (a == b)`. v0.3 (v2.5): decimales de coma fija ×1000 (`3.14159` → `3.142`), con promoción y conversión en asignaciones.
 
 ## D. Arquitectura
 Monolito Ring3 `v2.0/user/apps/f32.c` (~17.5K plano): lexer por líneas, parser descendente, AST (4096 nodos), semántica y walker. `tools/build32.py`: entrada `("f32", ["f32.c"])`. Límites: fuente 32K, 4096 líneas, 8192 tokens, 256 globales / 64 locales, 64 funciones, 8 params, 64 llamadas, 100000 iters, cadenas 512B. Salidas: 0 ok, 1 error programa, 2 mal uso. Formato error: `Error F32-0NN en archivo linea N: descripcion`.
@@ -49,7 +49,8 @@ Verificación final 05/11/2026 sobre `FacilOS-v2.2-f32.iso` (copia de terminal, 
 Terminal: `rc=0` + mensaje final en captura; `ejecutar menu` intacto. Editor: indent + dedent + Shift+Tab + Backspace + `.f32` Texto (capturas). Regresión misma ISO: t1_lib 258, tutf8 26, mem32 15, disco32 38, ipc32 111, equidad32 3 verdes; t2_gfx 12/7 idéntico en base limpia `14a3b74` (preexistente entorno, no regresión).
 
 ## N. Límites / no hecho / futuro
-Sin coloreado, sin depurador, sin `.f32x` (reservado), sin red, sin decimales. Topes en §D. CRLF solo tolerado, no generado.
+Sin depurador, sin `.f32x` (reservado), sin red. (v0.3 llegó:
+decimales de coma fija; editor con coloreado automático `.f32`.) Topes en §D. CRLF solo tolerado, no generado.
 
 ## O. Entrega
 Rama `v2.2-f32lang` (remoto `a2f50d9`, local cierra FASE 3-4 + fix + docs). Archivos: `user/apps/f32.c`, `terminal.c`, `editor.c`, `explorador.c`, `kernel32/exec.c`, `teclado.c/.h`, `lib/ulib.h`, `docs/f32-lang/` (12 spec + `lexer/parser/ejecucion/memoria/hallazgo-kernel/pruebas-f32` + 5 ejemplos), ISO `v2.0/build/iso/FacilOS-v2.2-f32.iso` (validada: arranca y ejecuta `.f32`). Históricas intactas.

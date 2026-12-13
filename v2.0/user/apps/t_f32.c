@@ -610,9 +610,74 @@ static void prueba_texto(void) {
             0, "hola\n");
 }
 
+/* v2.5: decimales de coma fija (x1000): literales con redondeo,
+ * aritmetica, promocion INT<->DEC, comparaciones e impresion. */
+static void prueba_decimal(void) {
+    u_print("t_f32: decimal...\n");
+    t_corre("dec-lit", "/t.f32",
+            "programa\n"
+            "    escribir 3.14159\n"
+            "    escribir 3.0\n"
+            "    escribir 0.250\n"
+            "fin\n",
+            0, "3.142\n3\n0.25\n");
+    t_corre("dec-ops", "/t.f32",
+            "programa\n"
+            "    escribir 1.5 + 2.25\n"
+            "    escribir 1.5 * 2\n"
+            "    escribir 7.5 / 2\n"
+            "    escribir 7.5 % 2\n"
+            "fin\n",
+            0, "3.75\n3\n3.75\n1.5\n");
+    t_corre("dec-mix", "/t.f32",
+            "programa\n"
+            "    escribir 1 + 0.5\n"
+            "    escribir 2 * 0.25\n"
+            "    escribir 10 / 4.0\n"
+            "fin\n",
+            0, "1.5\n0.5\n2.5\n");
+    t_corre("dec-cmp", "/t.f32",
+            "programa\n"
+            "    escribir 1.5 > 1\n"
+            "    escribir 2 == 2.0\n"
+            "    escribir 0.1 + 0.2 == 0.3\n"
+            "fin\n",
+            0, "verdadero\nverdadero\nverdadero\n");
+    t_corre("dec-var", "/t.f32",
+            "programa\n"
+            "    variable x = 1.5\n"
+            "    x = x + 1\n"
+            "    escribir x\n"
+            "    x = 3\n"
+            "    escribir x\n"
+            "    escribir -x\n"
+            "fin\n",
+            0, "2.5\n3\n-3\n");
+    t_corre("dec-func", "/t.f32",
+            "programa\n"
+            "funcion doble(n)\n"
+            "    retornar n * 2\n"
+            "finfuncion\n"
+            "    escribir doble(1.25)\n"
+            "fin\n",
+            0, "2.5\n");
+    t_corre("dec-numero", "/t.f32",
+            "programa\n"
+            "    escribir numero(\"2.5\")\n"
+            "    escribir numero(\"7\")\n"
+            "fin\n",
+            0, "2.5\n7\n");
+    t_falla("dec-div0", "/t.f32",
+            "programa\n"
+            "    escribir 1.5 / 0\n"
+            "fin\n",
+            "F32-050");
+}
+
 int main(void) {
     u_print("t_f32: bateria F32 Lang (v0.1)...\n");
     prueba_base();
+    prueba_decimal();
     prueba_texto();
     prueba_modulos();
     prueba_archivos();

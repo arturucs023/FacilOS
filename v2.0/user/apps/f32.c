@@ -32,6 +32,7 @@ void __main(void) {
 #define V_BOL 3
 #define V_ARR 4               /* arreglo: n elementos en pdato */
 #define V_REG 5               /* registro: n campos en pdato */
+#define V_DEC 6               /* v2.5: decimal coma fija x1000 */
 typedef struct {
     int tipo;
     int num;
@@ -43,6 +44,10 @@ typedef struct {
     char nombre[64];
     val_t v;
 } reg_campo_t;
+
+static int es_num_t(int t);   /* v2.5: INT o DEC (definido con los helpers) */
+static val_t mk_dec(int v);   /* v2.5: decimal coma fija x1000 */
+static int parse_dec_str(const char *s, int *out);
 
 /* ---- error ---- */
 static int ERR = 0, ERRL = 0;
@@ -69,6 +74,32 @@ static void emit_num(int v) {
     char nb[12];
     u_itoa(v, nb);
     emit(nb);
+}
+
+/* v2.5: decimal de coma fija (escalado x1000): entero sin punto si
+ * la fraccion es cero; si no, hasta 3 decimales sin ceros finales. */
+static void emit_dec(int v) {
+    char nb[16];
+    unsigned x, ep, fr;
+    int t = 0, dig[3], nl = 3;
+    if (v < 0) { emit("-"); x = 0u - (unsigned)v; }
+    else x = (unsigned)v;
+    ep = x / 1000u;
+    fr = x % 1000u;
+    u_itoa((int)ep, nb);
+    emit(nb);
+    if (!fr) return;
+    dig[0] = (char)('0' + (fr / 100) % 10);
+    dig[1] = (char)('0' + (fr / 10) % 10);
+    dig[2] = (char)('0' + fr % 10);
+    while (nl > 0 && dig[nl - 1] == '0') nl--;
+    emit(".");
+    while (t < nl) {
+        char c[2];
+        c[0] = (char)dig[t++];
+        c[1] = 0;
+        emit(c);
+    }
 }
 static void cierra_sal(void) {
     if (FSAL) { u_fclose(FSAL); FSAL = 0; }
@@ -195,6 +226,7 @@ static int lin_vacia(int l) {
 #define T_CAD 3
 #define T_RES 4
 #define T_OP 5
+#define T_DEC 6               /* v2.5: literal decimal (escalado x1000) */
 /* ops: + - * / % = == != < <= > >= ( ) , . [ ] */
 #define O_MAS 1
 #define O_MEN 2
@@ -317,13 +349,40 @@ static int lex_lin(int l) {
         }
         if (c >= '0' && c <= '9') {
             unsigned int v = 0;
+            int es_dec = 0;
             while (p < f && SRC[p] >= '0' && SRC[p] <= '9') {
                 v = v * 10 + (unsigned)(SRC[p] - '0');
                 if (v > 0x7FFFFFFFu) { falla(31, ln); return -1; }
                 p++;
             }
+            /* v2.5: fraccion ".ddd" (3 decimales, redondeo en el 4o
+               digito). Sin digito tras el punto no es decimal. */
+            if (p + 1 < f && SRC[p] == '.' &&
+                SRC[p + 1] >= '0' && SRC[p + 1] <= '9') {
+                int fd = 0, red = 0;
+                es_dec = 1;
+                p++;
+                while (p < f && SRC[p] >= '0' && SRC[p] <= '9') {
+                    if (fd < 3) {
+                        if (v > 214748364u) { falla(31, ln); return -1; }
+                        v = v * 10 + (unsigned)(SRC[p] - '0');
+                    } else if (fd == 3 && SRC[p] >= '5')
+                        red = 1;
+                    fd++;
+                    p++;
+                }
+                if (red) {
+                    if (v == 0x7FFFFFFFu) { falla(31, ln); return -1; }
+                    v++;
+                }
+                while (fd < 3) {
+                    if (v > 214748364u) { falla(31, ln); return -1; }
+                    v *= 10u;
+                    fd++;
+                }
+            }
             if (p < f && es_idc(SRC[p])) { falla(10, ln); return -1; }
-            if (mete_tok(T_ENT, ln, (int)v, 0)) return -1;
+            if (mete_tok(es_dec ? T_DEC : T_ENT, ln, (int)v, 0)) return -1;
             continue;
         }
         if (c == '"') {
@@ -526,6 +585,14 @@ static nodo_t *p_prim(void) {
         nodo_t *n = haz(N_LIT, ln);
         if (!n) return 0;
         n->n1 = V_INT;
+        n->n2 = TOKS[POS].ival;
+        POS++;
+        return n;
+    }
+    if (TOKS[POS].tipo == T_DEC) {
+        nodo_t *n = haz(N_LIT, ln);
+        if (!n) return 0;
+        n->n1 = V_DEC;
         n->n2 = TOKS[POS].ival;
         POS++;
         return n;
@@ -1677,7 +1744,7 @@ static int builtin_forma(int id, int *mn, int *mx, int *ret) {
     case BI_LONGITUD: *mn = *mx = 1; *ret = V_INT; return 0;
     case BI_BUSCAR: *mn = *mx = 2; *ret = V_INT; return 0;
     case BI_SUBCADENA: *mn = 2; *mx = 3; *ret = V_STR; return 0;
-    case BI_NUMERO: *mn = *mx = 1; *ret = V_INT; return 0;
+    case BI_NUMERO: *mn = *mx = 1; *ret = 0; return 0;   /* T_DESCON=0 (abajo) */
     default: return -1;
     }
 }
@@ -1841,7 +1908,8 @@ static val_t ev_builtin(int id, val_t *av, int na, int lin) {
     }
     if (id == BI_NUMERO) {
         /* numero(texto): entero inicial (espacios y signo; sin
-           digitos = 0). Para comparar lo leido con leer. */
+           digitos = 0). v2.5: con punto y digito devuelve decimal
+           de coma fija. Para comparar lo leido con leer. */
         const char *t;
         int i = 0, neg = 0;
         unsigned v = 0;
@@ -1856,6 +1924,23 @@ static val_t ev_builtin(int id, val_t *av, int na, int lin) {
             v = v * 10 + (unsigned)(t[i] - '0');
             if (v > 0x7FFFFFFFu) { v = 0x7FFFFFFFu; break; }
             i++;
+        }
+        if (t[i] == '.' && t[i + 1] >= '0' && t[i + 1] <= '9') {
+            int fd = 0, red2 = 0;
+            i++;
+            while (t[i] >= '0' && t[i] <= '9') {
+                if (fd < 3) {
+                    if (v <= 214748364u)
+                        v = v * 10 + (unsigned)(t[i] - '0');
+                } else if (fd == 3 && t[i] >= '5')
+                    red2 = 1;
+                fd++;
+                i++;
+            }
+            if (red2 && v < 0x7FFFFFFFu) v++;
+            while (fd < 3) { v *= 10u; fd++; }
+            if (neg) v = 0u - v;
+            return mk_dec((int)v);
         }
         if (neg && v) v = 0u - v;
         return mk_int((int)v);
@@ -1962,6 +2047,7 @@ static int inf_expr(nodo_t *n) {
     if (!n) return T_DESCON;
     if (n->tipo == N_LIT) {
         if (n->n1 == V_INT) return V_INT;
+        if (n->n1 == V_DEC) return V_DEC;
         if (n->n1 == V_STR) return V_STR;
         return V_BOL;
     }
@@ -2022,8 +2108,11 @@ static int inf_expr(nodo_t *n) {
         a = inf_expr(n->h[0]);
         if (ERR) return -1;
         if (n->n1 == O_MEN) {
-            if (a != T_DESCON && a != V_INT) { falla(43, n->lin); return -1; }
-            return V_INT;
+            if (a != T_DESCON && a != V_INT && a != V_DEC) {
+                falla(43, n->lin);
+                return -1;
+            }
+            return a == V_DEC ? V_DEC : V_INT;
         }
         if (a != T_DESCON && a != V_BOL) { falla(53, n->lin); return -1; }
         return V_BOL;
@@ -2042,7 +2131,8 @@ static int inf_expr(nodo_t *n) {
             return V_BOL;
         }
         if (n->n1 == O_EQ || n->n1 == O_NE) {
-            if (a != T_DESCON && b != T_DESCON && a != b) {
+            if (a != T_DESCON && b != T_DESCON && a != b &&
+                !(es_num_t(a) && es_num_t(b))) {
                 falla(43, n->lin);
                 return -1;
             }
@@ -2056,8 +2146,8 @@ static int inf_expr(nodo_t *n) {
                 (a == T_DESCON && b == V_STR)) {
                 return V_BOL;
             }
-            if ((a != T_DESCON && a != V_INT) ||
-                (b != T_DESCON && b != V_INT)) {
+            if ((a != T_DESCON && a != V_INT && a != V_DEC) ||
+                (b != T_DESCON && b != V_INT && b != V_DEC)) {
                 falla(43, n->lin);
                 return -1;
             }
@@ -2067,9 +2157,9 @@ static int inf_expr(nodo_t *n) {
         if (n->n1 == O_MAS && ((a == V_STR && (b == V_STR || b == T_DESCON)) ||
                                (b == V_STR && a == T_DESCON)))
             return V_STR;
-        if (a != T_DESCON && a != V_INT) { falla(43, n->lin); return -1; }
-        if (b != T_DESCON && b != V_INT) { falla(43, n->lin); return -1; }
-        return V_INT;
+        if (a != T_DESCON && a != V_INT && a != V_DEC) { falla(43, n->lin); return -1; }
+        if (b != T_DESCON && b != V_INT && b != V_DEC) { falla(43, n->lin); return -1; }
+        return (a == V_DEC || b == V_DEC) ? V_DEC : V_INT;
     }
     return T_DESCON;
 }
@@ -2128,7 +2218,8 @@ static int sem_inst(nodo_t *n, int infun) {
         if (i < 0) { falla(42, n->lin); return -1; }
         t = inf_expr(n->h[0]);
         if (ERR) return -1;
-        if (t != T_DESCON && t != SCOPE[i].tipo) {
+        if (t != T_DESCON && t != SCOPE[i].tipo &&
+            !(SCOPE[i].tipo == V_DEC && t == V_INT)) {
             /* Arreglos/registros: el tipo ya es especifico; si la
                variable era DESCON (p.ej. param), se admite. */
             falla(43, n->lin);
@@ -2428,6 +2519,146 @@ static val_t mk_str(char *s) {
     return r;
 }
 
+/* v2.5: valores decimales de coma fija (escalado x1000 en num).
+ * INT y DEC se promueven entre si (INT se escala x1000 con wrap
+ * unsigned, como la aritmetica entera v0.1). Sin helpers de 64 bits
+ * de libgcc: producto por limbs de 16 bits y division binaria. */
+static val_t mk_dec(int v) {
+    val_t r;
+    r.tipo = V_DEC;
+    r.num = v;
+    r.txt = 0;
+    r.n = 0;
+    r.pdato = 0;
+    return r;
+}
+
+static int es_num_t(int t) { return t == V_INT || t == V_DEC; }
+
+/* escala un INT/DEC a x1000 (wrap unsigned, como el resto) */
+static int a_escala(val_t v) {
+    if (v.tipo == V_DEC) return v.num;
+    return (int)((unsigned)v.num * 1000u);
+}
+
+/* division sin signo 64/32 por resta binaria */
+static void div64u(unsigned hi, unsigned lo, unsigned div,
+                   unsigned *qhi, unsigned *qlo) {
+    unsigned rh = 0, rl = 0, qh = 0, ql = 0;
+    int i;
+    for (i = 63; i >= 0; i--) {
+        unsigned bit = i >= 32 ? ((hi >> (i - 32)) & 1u)
+                               : ((lo >> i) & 1u);
+        rh = (rh << 1) | (rl >> 31);
+        rl = (rl << 1) | bit;
+        qh = (qh << 1) | (ql >> 31);
+        ql <<= 1;
+        if (rh > 0 || rl >= div) {
+            unsigned bor = rl < div ? 1u : 0u;
+            rl -= div;
+            rh -= bor;
+            ql |= 1u;
+        }
+    }
+    *qhi = qh;
+    *qlo = ql;
+}
+
+/* producto sin signo 32x32 -> (hi,lo) por limbs de 16 bits */
+static void mul64u(unsigned a, unsigned b, unsigned *hi, unsigned *lo) {
+    unsigned a1 = a >> 16, a0 = a & 0xFFFFu;
+    unsigned b1 = b >> 16, b0 = b & 0xFFFFu;
+    unsigned long long t0 = (unsigned long long)a0 * b0;
+    unsigned long long t1 = (unsigned long long)a0 * b1 +
+                            (unsigned long long)a1 * b0;
+    unsigned long long t2 = (unsigned long long)a1 * b1;
+    unsigned l = (unsigned)t0 + ((unsigned)t1 << 16);
+    unsigned carry = l < (unsigned)t0 ? 1u : 0u;
+    *lo = l;
+    *hi = (unsigned)t2 + (unsigned)(t1 >> 32) + carry +
+          (unsigned)(t0 >> 32);
+}
+
+/* (a*b)/1000 con signos (wrap de 32 bits en el resultado) */
+static int mul_fijo1000(int a, int b) {
+    unsigned ua = a < 0 ? 0u - (unsigned)a : (unsigned)a;
+    unsigned ub = b < 0 ? 0u - (unsigned)b : (unsigned)b;
+    unsigned hi, lo, qh, ql;
+    mul64u(ua, ub, &hi, &lo);
+    div64u(hi, lo, 1000u, &qh, &ql);
+    if ((a < 0) != (b < 0)) ql = 0u - ql;
+    return (int)ql;
+}
+
+/* (a*1000)/b con signos (b != 0 lo garantiza el llamador) */
+static int div_fijo1000(int a, int b) {
+    unsigned ua = a < 0 ? 0u - (unsigned)a : (unsigned)a;
+    unsigned ub = b < 0 ? 0u - (unsigned)b : (unsigned)b;
+    unsigned hi, lo, qh, ql;
+    mul64u(ua, 1000u, &hi, &lo);
+    div64u(hi, lo, ub, &qh, &ql);
+    if ((a < 0) != (b < 0)) ql = 0u - ql;
+    return (int)ql;
+}
+
+/* comparacion numerica INT/DEC: -1/0/1 */
+static int cmp_num(val_t a, val_t b) {
+    int ai, bi, af, bf;
+    if (a.tipo == V_DEC) { ai = a.num / 1000; af = a.num % 1000; }
+    else { ai = a.num; af = 0; }
+    if (b.tipo == V_DEC) { bi = b.num / 1000; bf = b.num % 1000; }
+    else { bi = b.num; bf = 0; }
+    if (ai != bi) return ai < bi ? -1 : 1;
+    if (af != bf) return af < bf ? -1 : 1;
+    return 0;
+}
+
+/* Parsea texto decimal estricto (signo, digitos, '.', digitos;
+ * 3 decimales con redondeo en el 4o). 1 ok y *out escalado, 0 no. */
+static int parse_dec_str(const char *s, int *out) {
+    const char *p = s;
+    unsigned v = 0;
+    int neg = 0, nd = 0, fd = 0, red = 0;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '-' || *p == '+') { neg = (*p == '-'); p++; }
+    while (*p >= '0' && *p <= '9') {
+        if (v > 214748364u) return 0;
+        v = v * 10 + (unsigned)(*p - '0');
+        nd++;
+        p++;
+    }
+    if (!nd) return 0;
+    if (*p == '.') {
+        p++;
+        if (!(*p >= '0' && *p <= '9')) return 0;
+        while (*p >= '0' && *p <= '9') {
+            if (fd < 3) {
+                if (v > 214748364u) return 0;
+                v = v * 10 + (unsigned)(*p - '0');
+            } else if (fd == 3 && *p >= '5')
+                red = 1;
+            fd++;
+            p++;
+        }
+        if (red) {
+            if (v == 0x7FFFFFFFu) return 0;
+            v++;
+        }
+        while (fd < 3) {
+            if (v > 214748364u) return 0;
+            v *= 10u;
+            fd++;
+        }
+    } else {
+        if (v > 2147483u) return 0;
+        v *= 1000u;
+    }
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p) return 0;
+    *out = neg ? (int)(0u - v) : (int)v;
+    return 1;
+}
+
 static int a_int(unsigned a, unsigned b, int op, int lin, int *out) {
     unsigned r;
     if (op == O_MAS) r = a + b;
@@ -2452,7 +2683,8 @@ static val_t ev_expr(nodo_t *n);
 static int eq_val(val_t a, val_t b) {
     int k;
     if (a.tipo != b.tipo) return 0;
-    if (a.tipo == V_INT || a.tipo == V_BOL) return a.num == b.num;
+    if (a.tipo == V_INT || a.tipo == V_BOL || a.tipo == V_DEC)
+        return a.num == b.num;
     if (a.tipo == V_STR) return !u_strcmp(a.txt, b.txt);
     if (a.tipo == V_ARR) {
         val_t *va, *vb;
@@ -2519,6 +2751,8 @@ static val_t ev_bin(nodo_t *n) {
             b.tipo == V_ARR || b.tipo == V_REG) {
             if (a.tipo != b.tipo) { falla(43, n->lin); return r; }
             eq = eq_val(a, b);
+        } else if (es_num_t(a.tipo) && es_num_t(b.tipo)) {
+            eq = cmp_num(a, b) == 0;
         } else if (a.tipo != b.tipo) {
             falla(43, n->lin);
             return r;
@@ -2546,6 +2780,14 @@ static val_t ev_bin(nodo_t *n) {
             else c = signo >= 0;
             return mk_bol(c);
         }
+        if (es_num_t(a.tipo) && es_num_t(b.tipo)) {
+            int cc2 = cmp_num(a, b);
+            if (n->n1 == O_LT) c = cc2 < 0;
+            else if (n->n1 == O_LE) c = cc2 <= 0;
+            else if (n->n1 == O_GT) c = cc2 > 0;
+            else c = cc2 >= 0;
+            return mk_bol(c);
+        }
         if (a.tipo != V_INT || b.tipo != V_INT) {
             falla(43, n->lin);
             return r;
@@ -2566,6 +2808,27 @@ static val_t ev_bin(nodo_t *n) {
         for (j = 0; j < lb; j++) s[la + j] = b.txt[j];
         s[la + lb] = 0;
         return mk_str(s);
+    }
+    if (a.tipo == V_DEC || b.tipo == V_DEC) {
+        int sa, sb, v;
+        if (!es_num_t(a.tipo) || !es_num_t(b.tipo)) {
+            falla(43, n->lin);
+            return r;
+        }
+        sa = a_escala(a);
+        sb = a_escala(b);
+        if (n->n1 == O_MAS) v = (int)((unsigned)sa + (unsigned)sb);
+        else if (n->n1 == O_MEN) v = (int)((unsigned)sa - (unsigned)sb);
+        else if (n->n1 == O_POR) v = mul_fijo1000(sa, sb);
+        else if (n->n1 == O_DIV) {
+            if (!sb) { falla(50, n->lin); return r; }
+            v = div_fijo1000(sa, sb);
+        } else {
+            if (!sb) { falla(50, n->lin); return r; }
+            if (sa == -2147483647 - 1 && sb == -1) v = 0;
+            else v = sa % sb;
+        }
+        return mk_dec(v);
     }
     if (a.tipo != V_INT || b.tipo != V_INT) { falla(43, n->lin); return r; }
     {
@@ -2588,6 +2851,7 @@ static val_t ev_expr(nodo_t *n) {
     if (!n) return r;
     if (n->tipo == N_LIT) {
         if (n->n1 == V_INT) return mk_int(n->n2);
+        if (n->n1 == V_DEC) return mk_dec(n->n2);
         if (n->n1 == V_STR) return mk_str(n->s);
         return mk_bol(n->n2);
     }
@@ -2753,6 +3017,8 @@ static val_t ev_expr(nodo_t *n) {
         if (ERR) return r;
         if (n->n1 == O_MEN) {
             unsigned x;
+            if (v.tipo == V_DEC)
+                return mk_dec((int)(0u - (unsigned)v.num));
             if (v.tipo != V_INT) { falla(43, n->lin); return r; }
             x = (unsigned)v.num;
             x = 0u - x;
@@ -2850,6 +3116,8 @@ static void emit_val(val_t v) {
     if (v.tipo == V_INT) {
         u_itoa(v.num, nb);
         emit(nb);
+    } else if (v.tipo == V_DEC) {
+        emit_dec(v.num);
     } else if (v.tipo == V_BOL) {
         emit(v.num ? "verdadero" : "falso");
     } else if (v.tipo == V_STR) {
@@ -2862,6 +3130,8 @@ static void emit_val(val_t v) {
             if (vec[k].tipo == V_INT) {
                 u_itoa(vec[k].num, nb);
                 emit(nb);
+            } else if (vec[k].tipo == V_DEC) {
+                emit_dec(vec[k].num);
             } else if (vec[k].tipo == V_BOL) {
                 emit(vec[k].num ? "verdadero" : "falso");
             } else if (vec[k].tipo == V_STR) {
@@ -2885,6 +3155,8 @@ static void emit_val(val_t v) {
             if (cm[k].v.tipo == V_INT) {
                 u_itoa(cm[k].v.num, nb);
                 emit(nb);
+            } else if (cm[k].v.tipo == V_DEC) {
+                emit_dec(cm[k].v.num);
             } else if (cm[k].v.tipo == V_BOL) {
                 emit(cm[k].v.num ? "verdadero" : "falso");
             } else if (cm[k].v.tipo == V_STR) {
@@ -2971,8 +3243,12 @@ int ex_inst(nodo_t *n) {
                 int gi = gvar_busca(md, base);
                 if (gi < 0) { falla(42, n->lin); return -1; }
                 if (GLOB[gi].v.tipo != v.tipo) {
-                    falla(43, n->lin);
-                    return -1;
+                    if (GLOB[gi].v.tipo == V_DEC && v.tipo == V_INT)
+                        v = mk_dec((int)((unsigned)v.num * 1000u));
+                    else {
+                        falla(43, n->lin);
+                        return -1;
+                    }
                 }
                 GLOB[gi].v = v;
                 return 0;
@@ -3036,7 +3312,14 @@ int ex_inst(nodo_t *n) {
             if (ERR) return -1;
             e = busca_var(n->s);
             if (!e) { falla(42, n->lin); return -1; }
-            if (e->v.tipo != v.tipo) { falla(43, n->lin); return -1; }
+            if (e->v.tipo != v.tipo) {
+                if (e->v.tipo == V_DEC && v.tipo == V_INT)
+                    v = mk_dec((int)((unsigned)v.num * 1000u));
+                else {
+                    falla(43, n->lin);
+                    return -1;
+                }
+            }
             e->v = v;
             return 0;
         }
@@ -3112,6 +3395,13 @@ int ex_inst(nodo_t *n) {
            por IPC (visible); en consola se lee la tecla cruda. */
         if (GUI_PADRE > 0) u_consola_linea(GUI_PADRE, buf, 256);
         else u_lee_linea(buf, 256);
+        if (e && e->v.tipo == V_DEC) {
+            int dv;
+            if (!parse_dec_str(buf, &dv)) { falla(54, n->lin); return -1; }
+            if (pon_var(n->s, mk_dec(dv), n->lin, NDEP > 0 ? 1 : 0))
+                return -1;
+            return 0;
+        }
         if (e && e->v.tipo != V_STR) { falla(54, n->lin); return -1; }
         {
             int l = u_strlen(buf);
@@ -3251,6 +3541,7 @@ int ex_inst(nodo_t *n) {
 static const char *tnom(int t) {
     if (t == T_ID) return "ID";
     if (t == T_ENT) return "ENT";
+    if (t == T_DEC) return "DEC";
     if (t == T_CAD) return "CAD";
     if (t == T_RES) return "RES";
     if (t == T_OP) return "OP";
@@ -3270,6 +3561,8 @@ static void vuelca_toks(void) {
         if (TOKS[i].tipo == T_ENT) {
             u_itoa(TOKS[i].ival, nb);
             emit(nb);
+        } else if (TOKS[i].tipo == T_DEC) {
+            emit_dec(TOKS[i].ival);
         } else if (TOKS[i].tipo == T_CAD || TOKS[i].tipo == T_ID) {
             emit(TOKS[i].sval);
         } else {

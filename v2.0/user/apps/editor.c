@@ -256,6 +256,88 @@ static void redo_mete(doc_t *d, int tipo, int pos, int len,
 }
 
 /* ---- operaciones de texto (con undo) ---- */
+/* v2.5: coloreado automatico de .f32 (resaltado de sintaxis).
+ * Palabras: 3 (azul); cadenas: 6 (naranja); numeros (con decimales):
+ * 4 (verde); comentarios #: 8 (gris); resto: color base del tema. */
+static int es_f32ruta(const char *r);
+
+static int f32_es_res(const char *s, int n) {
+    static const char *noms[] = {
+        "programa", "fin", "escribir", "leer", "variable", "si",
+        "sinosi", "sino", "finsi", "mientras", "finmientras",
+        "funcion", "finfuncion", "retornar", "y", "o", "no",
+        "verdadero", "falso", "importar", "para", "desde",
+        "hasta", "paso", "finpara", 0
+    };
+    int i = 0, j;
+    while (noms[i]) {
+        int m = 0, ok = 1;
+        while (noms[i][m]) m++;
+        if (m == n) {
+            for (j = 0; j < n; j++) {
+                char a = s[j], b = noms[i][j];
+                if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+                if (a != b) { ok = 0; break; }
+            }
+            if (ok) return 1;
+        }
+        i++;
+    }
+    return 0;
+}
+
+static void colorea_f32(doc_t *d, int desde, int hasta) {
+    int base = tema_claro ? 0 : 1;
+    int p = desde, f = hasta;
+    if (!d || !d->txt || !d->col) return;
+    if (p < 0) p = 0;
+    if (f > d->len) f = d->len;
+    while (p > 0 && d->txt[p - 1] != '\n') p--;
+    while (f < d->len && d->txt[f] != '\n') f++;
+    while (p < f) {
+        char c = d->txt[p];
+        if (c == '#') {
+            while (p < f) d->col[p++] = 8;
+            break;
+        }
+        if (c == '"') {
+            d->col[p++] = 6;
+            while (p < f && d->txt[p] != '"') d->col[p++] = 6;
+            if (p < f) d->col[p++] = 6;
+            continue;
+        }
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
+            int i0 = p, q;
+            unsigned char col;
+            while (p < f &&
+                   ((d->txt[p] >= 'A' && d->txt[p] <= 'Z') ||
+                    (d->txt[p] >= 'a' && d->txt[p] <= 'z') ||
+                    (d->txt[p] >= '0' && d->txt[p] <= '9') ||
+                    d->txt[p] == '_'))
+                p++;
+            col = (unsigned char)(f32_es_res(d->txt + i0, p - i0) ? 3 : base);
+            for (q = i0; q < p; q++) d->col[q] = col;
+            continue;
+        }
+        if (c >= '0' && c <= '9') {
+            int visto_punto = 0;
+            while (p < f) {
+                char ch = d->txt[p];
+                if (ch >= '0' && ch <= '9') { d->col[p++] = 4; continue; }
+                if (ch == '.' && !visto_punto && p + 1 < f &&
+                    d->txt[p + 1] >= '0' && d->txt[p + 1] <= '9') {
+                    visto_punto = 1;
+                    d->col[p++] = 4;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        d->col[p++] = (unsigned char)base;
+    }
+}
+
 static int cabe(doc_t *d, int n) { return d->len + n <= MAXTXT; }
 
 /* inserta n bytes en pos (est/col paralelos o pen). registra=1 undo. */
@@ -305,6 +387,7 @@ static int doc_ins(doc_t *d, int pos, const char *t, const unsigned char *e,
     d->sucio = 1;
     bus_nh = 0;
     bus_sel = -1;
+    if (!e && !c && es_f32ruta(d->ruta)) colorea_f32(d, pos, pos + n);
     return 0;
 }
 
@@ -347,6 +430,7 @@ static int doc_del(doc_t *d, int pos, int n, int registra) {
     d->sucio = 1;
     bus_nh = 0;
     bus_sel = -1;
+    if (es_f32ruta(d->ruta)) colorea_f32(d, pos, pos);
     return 0;
 }
 
@@ -813,6 +897,7 @@ static int doc_carga(doc_t *d, const char *ruta) {
         d->sucio = 1;
         d->cur = d->anc = 0;
         if (!d->len && es_f32ruta(ruta)) f32_plantilla(d);
+        if (es_f32ruta(ruta)) colorea_f32(d, 0, d->len);
         return -2;   /* corrupto pero texto recuperado */
     }
     /* texto normal */
@@ -847,6 +932,7 @@ static int doc_carga(doc_t *d, const char *ruta) {
         d->slin = d->scol = 0;
         d->u_n = d->r_n = 0;
         if (!d->len && es_f32ruta(ruta)) f32_plantilla(d);
+        if (es_f32ruta(ruta)) colorea_f32(d, 0, d->len);
         return tot >= MAXTXT ? 1 : 0;   /* 1 = truncado */
     }
 }
@@ -964,6 +1050,7 @@ static int doc_guarda(doc_t *d, const char *ruta) {
     }
     d->es_f32r = fmt;
     d->sucio = 0;
+    if (!fmt && es_f32ruta(ruta)) colorea_f32(d, 0, d->len);
     {
         char b[64];
         int t = 0, q = 0;
