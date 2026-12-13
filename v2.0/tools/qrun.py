@@ -29,8 +29,9 @@ if HDD != "-":
 args += ["-boot", "order=d", "-m", "32", "-display", "none",
          "-serial", f"file:{ser}", "-monitor", f"tcp:127.0.0.1:{PORT},server,nowait"]
 if os.environ.get("QRUN_RED") == "1":
-    # v2.3-red F1: red virtual opcional (user-net + RTL8139). Por
-    # defecto NO hay red: el arranque sin adaptador debe seguir
+    # v2.3-red F1: red virtual opcional (user-net). Por defecto
+    # virtio-net-pci (el adaptador que se usa en VirtualBox; RTL8139
+    # con QRUN_NIC=rtl8139). Sin adaptador el arranque debe seguir
     # funcionando. MAC fija para pruebas reproducibles.
     # v2.3-red F5: QRUN_FWD="HP:GP[,HP2:GP2]" reenvia puertos del
     # anfitrion al invitado (pruebas de escucha pasiva).
@@ -40,10 +41,10 @@ if os.environ.get("QRUN_RED") == "1":
             hp, gp = rr.split(":")
             red += ",hostfwd=tcp::%s-:%s" % (hp.strip(), gp.strip())
     args += ["-netdev", red,
-             "-device", ("virtio-net-pci,netdev=red0,"
+             "-device", ("rtl8139,netdev=red0,"
                          "mac=52:54:00:12:34:56"
-                         if os.environ.get("QRUN_NIC") == "virtio"
-                         else "rtl8139,netdev=red0,"
+                         if os.environ.get("QRUN_NIC") == "rtl8139"
+                         else "virtio-net-pci,netdev=red0,"
                          "mac=52:54:00:12:34:56")]
     if os.environ.get("QRUN_PCAP"):
         args += ["-object",

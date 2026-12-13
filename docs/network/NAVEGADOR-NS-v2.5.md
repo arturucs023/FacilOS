@@ -95,7 +95,11 @@ ya hacía HTTPS (este con 1 reintento). Regresión dedicada: `t_churn` (120 fetc
 descargas de foto de ~570 KB + recuperación, en el FULL). La causa
 raíz en el driver RTL8139 (TOK tardío que deja `tx_ocupado` obsoleto)
 queda como trabajo de kernel aparte si se quiere eliminar el
-transitorio en vez de absorberlo.
+transitorio en vez de absorberlo. Nota (dic-2026): las pruebas del
+proyecto se hacen en VirtualBox con virtio-net, así que el harness
+(`qrun.py`) usa virtio-net-pci por defecto (`QRUN_NIC=rtl8139` para
+el comportamiento anterior); el FULL sobre virtio es verde y
+`t_churn` baja de minutos a segundos (12 s frente a 233 s).
 
 ## JS con Duktape (fase 1, v2.5)
 
